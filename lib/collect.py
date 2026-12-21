@@ -43,10 +43,11 @@ data.json schema (all dates in the local time zone of the machine):
               top_month_lines, median_month_lines, longest_mr_title {title, chars}, first_words
   quarters    [{label, months, commits, lines_added, mrs_opened, mrs_reviewed, prompts, mr_titles}]
   prompts     null without history, else total, skipped_personal, by_month, by_project, topics,
-              struggle_phrases, busiest_day, slash_commands [{command, total, by_month}], struggle_samples {month: [str]} ({} without --prompt-samples),
+              struggle_phrases, busiest_day, slash_commands [{command, total, by_month}], slash_uses, struggle_samples {month: [str]} ({} without --prompt-samples),
               pair {per_merged_mr, streak_days, top_hour, hours [24], active_days}
   struggle    fix_titles_by_month {month: [fix, all]}, fix_samples [str], top_branch_days [{host, project, ref, date, pushes}]
   first_seen  {keyword: {first, total, by_month}}
+  type_signals the values of the developer type table in SKILL.md, from all the data (see the "Developer type signals" section of digest.md)
 """
 import argparse
 import fnmatch
@@ -76,6 +77,13 @@ AUTO_TITLES = [re.compile(re.escape(t), re.I) for t in
 ASSET = ('.obj', '.stl', '.dae', '.usd', '.usda', '.jsonl', '.ply', '.pcd', '.png', '.svg', '.lock', '.csv')
 ASSET_DIRS = ('node_modules', 'dist', 'build', 'vendor', 'third_party')
 ASSET_NAMES = ('.min.js', '.min.css', '.map', 'package-lock.json', 'yarn.lock')
+# Extension sets and keyword groups of the developer type table in SKILL.md.
+CONFIG_EXT = ('.yaml', '.xml', '.xacro', '.urdf', '.launch')
+CODE_EXT = ('.cpp', '.hpp', '.h', '.c', '.py')
+SIM_EXT = ('.usd', '.usda', '.obj', '.stl', '.dae')
+TYPE_WORDS = {'Conductor': ('agent', 'skill', 'llm'), 'Field Engineer': ('can', 'ethercat', 'calibration', 'camera'),
+              'Control Tuner': ('controller', 'force', 'admittance', 'impedance', 'mpc', 'trajectory'),
+              'Eye': ('perception', 'camera', 'yolo', 'pointcloud', 'handeye', 'calibration')}
 SKIP_DIRS = {'install', 'build', '.cache', 'site-packages', 'node_modules', '.local', '.cargo', '.rustup', '.npm', '.venv', 'venv',
              '__pycache__', 'snap'}
 NOT_COUNTED = {'deleted', 'joined', 'left', 'imported'}
@@ -857,6 +865,7 @@ def build(args, start, end, now, ident, used, skipped, gh_meta, C, events, mrs, 
     # lines from local numstat, one commit per group. A squash commit counts only when no source commit of its MR has numstat.
     lm = defaultdict(Counter)
     ext = defaultdict(Counter)
+    na = Counter()  # lines without assets by extension
     for k, g in groups.items():
         files = next((c['files'] for c in g if c['files'] is not None), None)
         if files is None or k in auto_keys or k not in real and any(C.c.get(x, {}).get('files') is not None for c in g for x in sq.get(c['sha'], [])):
@@ -865,12 +874,13 @@ def build(args, start, end, now, ident, used, skipped, gh_meta, C, events, mrs, 
         lm[mm]['commits'] += 1
         for a, dl, p in files:
             asset = is_asset(p)
+            x = os.path.splitext(p.split('=>')[-1].strip(' }'))[1].lower() or os.path.basename(p)
             lm[mm]['added_all'] += a
             lm[mm]['deleted_all'] += dl
             if not asset:
                 lm[mm]['added'] += a
                 lm[mm]['deleted'] += dl
-            x = os.path.splitext(p.split('=>')[-1].strip(' }'))[1].lower() or os.path.basename(p)
+                na[x] += a + dl
             ext[x][f'q{qof.get(mm, 0) + 1}'] += a + dl
     lines = {k: sum(v[k] for v in lm.values()) for k in ('added', 'deleted', 'added_all', 'deleted_all')}
     lines.update({'asset_extensions': list(ASSET), 'asset_paths': [d + '/' for d in ASSET_DIRS] + list(ASSET_NAMES), 'by_month': {mm: dict(v) for mm, v in sorted(lm.items())},
@@ -979,24 +989,49 @@ def build(args, start, end, now, ident, used, skipped, gh_meta, C, events, mrs, 
     first_seen = {w: {'first': first[w], 'total': sum(kwm[w].values()), 'by_month': dict(sorted(kwm[w].items()))}
                   for w in sorted(first, key=first.get)}
 
-    masked = Counter()
+    # The values of the developer type table in SKILL.md, from all the data
+    pr = prompts or {}
+    exts = sorted(ext.items(), key=lambda x: (-sum(x[1].values()), x[0]))
+    type_signals = {
+        'lines_no_assets': lines['added'] + lines['deleted'], 'lines_with_assets': lines['added_all'] + lines['deleted_all'],
+        'added_no_assets': lines['added'], 'deleted_no_assets': lines['deleted'],
+        'config_lines': sum(na[e] for e in CONFIG_EXT), 'code_lines': sum(na[e] for e in CODE_EXT),
+        'first_extension': exts[0][0] if exts else None, 'repos_with_commits': commits['repos'],
+        'first_seen_months': len({v['first'][:7] for v in first_seen.values()}),
+        'mrs_opened': len(mrs), 'mrs_reviewed': len(reviewed), 'mrs_5_notes': sum(r['notes'] >= 5 for r in mrs),
+        'branch_days_10_pushes': sum(n >= 10 for n in bd.values()),
+        'fix_titles': sum(fm.values()), 'push_titles': sum(tm.values()),
+        'first_word': records['first_words'][0][0] if records['first_words'] else None, 'commits': commits['total'],
+        'prompts': pr.get('total'), 'struggle_prompts': sum(v['struggle'] for v in pr.get('by_month', {}).values()) if pr else None,
+        'slash_uses': pr.get('slash_uses'),
+        'keywords': {t: {'words': list(ws), 'commits': sum(first_seen.get(w, {}).get('total', 0) for w in ws),
+                         'prompts': sum(pr['topics'].get(w, {}).get('total', 0) for w in ws) if pr else None}
+                     for t, ws in TYPE_WORDS.items()}}
+
+    # One entry for each name and e-mail that differ only by case. The files mask the e-mail, the terminal shows it in full.
+    grp = defaultdict(lambda: [Counter(), set(), 0])
     for (nm, e), c in ident.matched.items():
-        masked[(nm, mask(e))] += c
-    MATCHED[:] = [{'name': nm, 'email': e or '-', 'count': c} for (nm, e), c in ident.matched.most_common()]
+        g = grp[(nm.lower(), mask(e.lower()))]
+        g[0][nm] += c
+        g[1].add(e.lower())
+        g[2] += c
+    ids = sorted(grp.items(), key=lambda x: (-x[1][2], x[0]))
+    masked = [(g[0].most_common(1)[0][0], k[1], g[2]) for k, g in ids]
+    MATCHED[:] = [{'name': g[0].most_common(1)[0][0], 'email': ', '.join(sorted(g[1])) or '-', 'count': g[2]} for _, g in ids]
     sources = {**{f'gitlab:{h}': True for h in used}, **{f'gitlab:{s["host"]}': False for s in skipped if s['host'] != 'github.com'},
                'github': bool(gh_meta), 'local_git': nrepos > 0, 'prompts': prompts is not None}
     meta = {'range': {'from': start.isoformat(), 'to': end.isoformat()}, 'tz': str(now.tzinfo),
             'hosts_used': used, 'hosts_skipped': skipped, 'github': gh_meta, 'sources': sources, 'local_repos_scanned': nrepos,
             'identities': {'known': {'names': sorted(ident.names), 'logins': sorted(ident.logins),
                                      'emails': sorted(mask(e) for e in ident.emails)},
-                           'matched': [{'name': n, 'email': e, 'count': k} for (n, e), k in masked.most_common()]},
+                           'matched': [{'name': n, 'email': e, 'count': k} for n, e, k in masked]},
             'generated': now.isoformat(timespec='seconds'), 'auto_keywords': auto,
             'dropped_push_events': {h: dict(c) for h, c in dropped.items()},
             'network_requests': len(REQUESTS), 'fails': FAILS, 'prompt_samples': args.prompt_samples,
             'excluded_projects': {'patterns': EXCL_PROJECTS, 'matched': len(EXCL_HIT)}}
     return {'meta': meta, 'days': days, 'totals': totals, 'mrs': mrs_sec, 'commits': commits, 'lines': lines,
             'projects': projects, 'clock': clock, 'memorable': memorable, 'records': records, 'quarters': quarters, 'prompts': prompts,
-            'struggle': struggle, 'first_seen': first_seen}
+            'struggle': struggle, 'first_seen': first_seen, 'type_signals': type_signals}
 
 
 def find_memorable(cc, mg, prompts, start, end):
@@ -1109,6 +1144,7 @@ def load_prompts(args, start, end):
             'busiest_day': {'date': pday[0][0], 'prompts': pday[0][1]} if pday else None,
             'slash_commands': [{'command': c, 'total': sum(v.values()), 'by_month': dict(sorted(v.items()))}
                                for c, v in sorted(sl.items(), key=lambda x: -sum(x[1].values()))[:30]],
+            'slash_uses': sum(sum(v.values()) for v in sl.values()),
             'struggle_samples': samples,
             'pair': {'per_merged_mr': None, 'streak_days': best, 'top_hour': hours.index(max(hours)) if ps else None,
                      'hours': hours, 'active_days': len(pdays)}}
@@ -1197,6 +1233,31 @@ def digest(D):
     L += ['- Top branch-days: ' + '; '.join(f'{x["pushes"]} {x["date"]} {x["project"].split("/")[-1]} {short(x["ref"], 50)}' for x in S['top_branch_days'])]
     L += [f'  - {s}' for s in S['fix_samples']]
     L += ['', '## First seen (commit titles and file paths): ' + ', '.join(f'{k} {v["first"]} ({v["total"]})' for k, v in D['first_seen'].items())]
+    Y = D.get('type_signals')
+    if Y:
+        def pc(a, b):
+            return f'{100 * a / b:.1f} %' if b else '-'
+
+        def x(a, b):
+            return f'{a / b:.2f}' if b else '-'
+        L += ['', '## Developer type signals (all data, words of the type table in SKILL.md)',
+              f'- Lines without assets {Y["lines_no_assets"]}. Configuration lines ({" ".join(CONFIG_EXT)}) {Y["config_lines"]} = '
+              f'{pc(Y["config_lines"], Y["lines_no_assets"])}. Code lines ({" ".join(CODE_EXT)}) {Y["code_lines"]} = {pc(Y["code_lines"], Y["lines_no_assets"])}.',
+              f'- Lines with assets {Y["lines_with_assets"]} = {x(Y["lines_with_assets"], Y["lines_no_assets"])} times the lines without assets. '
+              f'First extension of all lines: {Y["first_extension"]}. It is an asset extension of the table ({" ".join(SIM_EXT)}): '
+              f'{"yes" if Y["first_extension"] in SIM_EXT else "no"}.',
+              f'- Deleted lines without assets {Y["deleted_no_assets"]} = {x(Y["deleted_no_assets"], Y["added_no_assets"])} of the added lines without assets.',
+              f'- Repos with commits {Y["repos_with_commits"]}. Months with a first date in "First seen": {Y["first_seen_months"]}.',
+              f'- MRs and PRs opened {Y["mrs_opened"]}, with 5 notes or more {Y["mrs_5_notes"]}. Reviewed {Y["mrs_reviewed"]} = '
+              f'{x(Y["mrs_reviewed"], Y["mrs_opened"])} of opened.',
+              f'- Branch-days with 10 pushes or more: {Y["branch_days_10_pushes"]}.',
+              f'- Fix-like push titles {Y["fix_titles"]} of {Y["push_titles"]} = {pc(Y["fix_titles"], Y["push_titles"])}. '
+              f'First word in first_words: {Y["first_word"]}.']
+        if Y['prompts'] is not None:
+            L.append(f'- Prompts {Y["prompts"]} = {x(Y["prompts"], Y["commits"])} for each commit. Struggle prompts {Y["struggle_prompts"]} = '
+                     f'{pc(Y["struggle_prompts"], Y["prompts"])}. Slash command uses {Y["slash_uses"]}.')
+        L += [f'- {t} keywords ({" ".join(v["words"])}): commits {v["commits"]} = {pc(v["commits"], Y["commits"])} of {Y["commits"]} commits'
+              + ('.' if v['prompts'] is None else f', prompts {v["prompts"]} = {pc(v["prompts"], Y["prompts"])}.') for t, v in Y['keywords'].items()]
     P = D['prompts']
     if P:
         L += ['', f'## Prompts: {P["total"]} (skipped as personal {P["skipped_personal"]}), busiest day {P["busiest_day"]}']
@@ -1250,7 +1311,7 @@ def main():
         json.dump(D, f, indent=1, default=str)
     with open(os.path.join(args.out, 'digest.md'), 'w') as f:
         f.write(digest(D))
-    print('Identities that matched (check that they are all you). The files show the e-mails masked:')
+    print('Identities that matched (check that they are all you). This list shows the full e-mails. The files show the same entries with masked e-mails:')
     for x in MATCHED:
         print(f'  {x["name"]} | {x["email"]} | {x["count"]}')
     print(f'Sources: {D["meta"]["sources"]}')

@@ -540,6 +540,13 @@ def build(D, story):
             big = sorted((p for p in D['projects']['items'] if stream_of(p, st['streams']) is None), key=lambda p: (-len(p['dates']), p['project']))
             print(f'Warning: {len(other)} active days are in projects without a work stream. Add patterns for them. '
                   'Largest: ' + ', '.join(f'{p["project"]} {len(p["dates"])}' for p in big[:5]))
+    dword = 'stream' if st.get('streams') else 'project'
+    if ranked and st.get('streams'):
+        # The agent checks the developer type with these shares. The sum holds all streams and "Other".
+        dsum = sum(len(ds) for _, ds in ranked) + len(other)
+        print('Work stream ranking (active days, share of the sum of all stream days and Other):')
+        for sname, sdays in ranked + [('Other', other)]:
+            print(f'  {sname}: {len(sdays)} days, {100 * len(sdays) / dsum:.1f} %')
     snote = f'<p class="note rv late">{E(st["streams_note"])}</p>' if st.get('streams_note') else ''
     if snote and ranked and re.search(r'(?i)estimat', st['streams_note']):
         # The ranking uses active days. A note about the old event estimate would be wrong on this card.
@@ -553,13 +560,14 @@ def build(D, story):
              + '</div><p class="qr" aria-live="polite"></p>', 'Quiz time', GRID))
     if ranked:
         top5, more = ranked[:5], ranked[5:]
-        also = [f'{E(s)} {len(ds)}' for s, ds in more[:6]] + ([f'{len(more) - 6} more'] if len(more) > 6 else []) + ([f'Other {len(other)}'] if other else [])
+        cap = 12 if st.get('streams') else 6  # a story has at most 12 streams, so the card shows every stream
+        also = [f'{E(s)} {len(ds)}' for s, ds in more[:cap]] + ([f'{len(more) - cap} more'] if len(more) > cap else []) + ([f'Other {len(other)}'] if other else [])
         also = f'<p class="also rv late">Also: {" · ".join(also)}</p>' if also else ''
         add(('t-pink', kt('Your top projects')
              + ''.join(f'<div class="rank rv r{i}" style="--i:{rank_order(i)}"><span class="ri">{i}</span><span class="rn">{E(s)}'
                        f'<span class="track"><span class="fill" style="width:{100 * len(ds) / len(top5[0][1]):.1f}%"></span></span></span>'
                        f'<span class="rs">{len(ds)}<small>active days</small></span></div>'
-                       for i, (s, ds) in enumerate(top5, 1)) + also + snote + f'<p class="note rv late">{DAYS_NOTE}</p>',
+                       for i, (s, ds) in enumerate(top5, 1)) + also + snote + f'<p class="note rv late">{DAYS_NOTE.format(dword)}</p>',
              'Projects by active days', STRIPES))
         months, m_ = [], date(start.year, start.month, 1)
         while m_ <= end:
@@ -574,8 +582,10 @@ def build(D, story):
         else:
             bm, bc = max(per_month.items(), key=lambda x: (x[1], x[0]))
             lsent = f'{month_name(bm, "%B %Y")} had the most projects at once: <b>{bc}</b> with active days.'
+        # A range that starts in the middle of a month has the same month name twice. Then both get the year.
+        mlab = {mo: month_name(mo) + (month_name(mo, " %y") if [month_name(x) for x in months].count(month_name(mo)) > 1 else '') for mo in months}
         add(('t-ink', kt('Your year, project by project') + f'<div class="lanes" style="--m:{len(months)}"><span></span>'
-             + ''.join(f'<span class="lm" data-s="{month_name(mo)[0]}">{month_name(mo)}</span>' for mo in months)
+             + ''.join(f'<span class="lm" data-s="{month_name(mo)[0]}">{mlab[mo]}</span>' for mo in months)
              + ''.join(f'<span class="ln rv" title="{E(s)}">{E(s)}</span>'
                        + ''.join(f'<i class="l{0 if not v else min(4, 1 + int(4 * v / (mx + 1e-9)))}" style="--c:{j}" '
                                  f'title="{E(s)}, {month_name(mo, "%b %Y")}: {v} active days"></i>' for j, (mo, v) in enumerate(zip(months, row)))
@@ -774,13 +784,13 @@ def build(D, story):
               '<div class="pn">' + ''.join(f'<div><b>{n(v)}</b><span>{t}</span></div>' for v, t in nums) + '</div>'
               + (f'<p class="ph">{"Top projects by active days" if ranked else "Top work streams" if stot else "Top repos"}</p><ol class="p5">'
                  + ''.join(f'<li><i>{j}</i><span>{E(s)}</span><b>{v}</b></li>' for j, (s, v) in enumerate(top, 1)) + '</ol>' if top else '')
-              + (f'<p class="pnote">{DAYS_NOTE}</p>' if ranked else f'<p class="pnote">{SHARE_NOTE}</p>' if stot or (top and unit == 'events') else '')
+              + (f'<p class="pnote">{DAYS_NOTE.format(dword)}</p>' if ranked else f'<p class="pnote">{SHARE_NOTE}</p>' if stot or (top and unit == 'events') else '')
               + '<div class="pf">' + (f'<div><b>{foot[0]}</b><span>{foot[1]}</span></div>' if foot else '<div></div>')
               + (f'<div><span>Developer type</span><b>{E(dt["name"])}</b></div>' if dt else '') + '</div></div>')
     if nums:
         add(('t-ink t-poster', poster, '', BLOBS + RAYS, ' data-confetti="900"'))
 
-    add(('t-cream', kt('How this was counted', 'small-h') + '<ul class="foot rv">' + ''.join(f'<li>{x}</li>' for x in footnotes(D, used, bool(sum(hours_)) and ('commits' if cclock else 'events'), bool(ranked))) + '</ul>',
+    add(('t-cream', kt('How this was counted', 'small-h') + '<ul class="foot rv">' + ''.join(f'<li>{x}</li>' for x in footnotes(D, used, bool(sum(hours_)) and ('commits' if cclock else 'events'), dword if ranked else '')) + '</ul>',
          'Footnotes', DOTS))
 
     sections = ''.join(card(i, *c) for i, c in enumerate(cards, 1))
@@ -795,10 +805,10 @@ def build(D, story):
 
 
 SHARE_NOTE = 'Share of your counted events, by repository. It is not working time. Work on a shared library for one product counts for the library.'
-DAYS_NOTE = 'A day counts when you had a counted event or a commit in the project. One day can count for several projects. It is not working time.'
+DAYS_NOTE = 'A day with a counted event or a commit counts once in a {0}. One day can count for several {0}s. It is not working time.'
 
 
-def footnotes(D, used, clock, ranked=False):
+def footnotes(D, used, clock, ranked=''):
     m, cm, lines = D['meta'], D['commits'], D['lines']
     out = [E('Sources: ' + ', '.join(used) + '.')]
     skipped = m.get('hosts_skipped', [])
@@ -823,7 +833,7 @@ def footnotes(D, used, clock, ranked=False):
     if int(cm.get('auto_left_out') or 0) > 0:
         out.append(f'{int(cm["auto_left_out"]):,} automatic commits (pre-commit updates) do not count.')
     if ranked:
-        out.append('Top projects: ' + DAYS_NOTE)
+        out.append('Top projects: ' + DAYS_NOTE.format(ranked))
     elif D['projects']['items']:
         out.append('Project time share is an estimate from the share of events on each active day, not from hours.')
     if lines['added']:
@@ -960,7 +970,7 @@ h3{font-size:clamp(1.35rem,2.2vw,1.7rem);letter-spacing:-.01em}
 .rec span{font-weight:600;font-size:.95rem;line-height:1.3;display:block;margin-top:.15rem}
 .cols3{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:1.1rem;margin-top:.4rem}
 .blk{background:rgba(20,16,31,.24);border-radius:22px;padding:1.4rem}
-.blk p{font-size:1.28rem;line-height:1.45;margin:0;font-weight:600}
+.blk p{font-size:1.28rem;line-height:1.45;margin:0;font-weight:400}
 q{font-style:italic;font-weight:800}
 .fast{font-size:clamp(1.15rem,2.5vw,1.8rem);line-height:1.38;font-weight:500;padding-left:1.6rem}
 .fast b{font-weight:900}

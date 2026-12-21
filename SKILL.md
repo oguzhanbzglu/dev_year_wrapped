@@ -33,7 +33,7 @@ Expected time: 10 to 20 minutes. The first collector run takes 2 to 10 minutes. 
 - Do not copy them into a shared repository.
 - Do not put `OUT` into the workspace of a client project.
 - Do not share `OUT/cache/`. It holds raw API replies.
-- Delete `OUT/cache/` when the person does not need a new run.
+- The person can delete `OUT/cache/` when they need no new run. Do not delete it for them.
 
 ## Preconditions
 
@@ -75,6 +75,7 @@ The browser is optional. Do not install a browser. If no browser exists, tell th
 1. At least one of `glab` and `gh` must be logged in.
 2. Do not log in for the person. Do not ask for a token.
 3. For each tool that is not logged in, give the person the command: `glab auth login --hostname <host>` or `gh auth login`.
+   When one `glab` host is logged in, do not ask about the other GitLab hosts before step 2. Report each skipped host after step 2.
 4. Continue when the person says that the login is done.
 5. If none is logged in after that, stop.
 
@@ -133,6 +134,7 @@ After the run:
 
 1. Read `OUT/digest.md` completely.
 2. Read these sections of the digest with care: "Memorable days", the line "Commit clock", the line "Agent pair" in the "Prompts" section, the column "dates" of the "Projects" table and the line "Projects with commits and no events".
+   Use "Commit clock" and "Agent pair" for pace findings (see "Pace changes"): a bullet in a chapter or an item of `faster`.
 3. Read `SKILL_DIR/story.schema.md`.
 4. Write `OUT/story.json`.
 
@@ -143,6 +145,7 @@ Rules for each text in the story:
 - A derived number is permitted when you compute it from numbers in `digest.md`. Examples: a sum, a difference, a rank such as "lowest full month".
 - Do the arithmetic again before you write a derived number.
 - Do not invent facts.
+- Milestone dates are MR created dates. The digest has no merge dates.
 - Do not use praise words (great, amazing, impressive and similar).
 - Write short sentences. Do not use semicolons.
 - Copy MR and PR titles only from the quoted titles in the "MRs and PRs" list of `digest.md`.
@@ -166,10 +169,11 @@ Rules for each text in the story:
 4. Write one stream for each group, with glob patterns on the project path.
 5. If more than 12 projects exist, show the grouping to the person. Ask the person to confirm it before you continue.
 
-The top projects card ranks the streams by active days. A day counts for each project in which the person had a counted event or a commit. Projects without a work stream go to "Other". "Other" takes no rank. The card shows it at the end of the "Also" line.
+The top projects card ranks the streams by active days. A day counts when the person had a counted event or a commit in a project of the stream. Inside one stream, a day counts once. One day can count for several streams. Projects without a work stream go to "Other". "Other" takes no rank. The card shows it at the end of the "Also" line.
 
 1. Ask the person once: "Did you use a shared library mainly for one product?"
 2. If yes, write that fact into `streams_note`. Example: "Library work in Q2 was mainly for Product X."
+   If no or not sure, leave out `streams_note`. Tell the person in the final report that the page does not split library days by product.
 3. Use `streams_note` only for a fact that the person confirmed. Do not write how the days are counted. The card already says it.
 4. Do not move days from one stream to another.
 
@@ -200,33 +204,32 @@ Put each pace finding in one of these places:
 
 Pick one type from this table. Pick the type that holds for the whole range, not for one month.
 
-Compute the value of each signal from `digest.md`. The thresholds are a start. Use them unless the data shows a clear reason to change one. Write each threshold that you change, and its reason, in the final report.
+Read the value of each signal in the section "Developer type signals" of `digest.md`. The section computes each value from all the data. Read the stream shares in the work stream ranking that the generator prints (step 4). The thresholds are a start. Use them unless the data shows a clear reason to change one. Write each threshold that you change, and its reason, in the final report.
 
 Words in the table:
 
-- "Lines" are the lines added plus the lines deleted. "Lines without assets" come from the line "Commits ... Lines ... without assets" in "Totals". The lines of one extension come from the line "File extensions".
-- "Configuration lines" are the lines of `.yaml`, `.xml`, `.xacro`, `.urdf` and `.launch`.
-- "Code lines" are the lines of `.cpp`, `.hpp`, `.h`, `.c` and `.py`.
-- "Keyword count" is the sum of the counts in brackets in "First seen" for the listed words.
-- "Top work stream share" is the share of the estimated days of the projects that the top stream takes.
+- "Lines" are the lines added plus the lines deleted. "Configuration lines" (`.yaml`, `.xml`, `.xacro`, `.urdf`, `.launch`) and "Code lines" (`.cpp`, `.hpp`, `.h`, `.c`, `.py`) are lines without assets. Their shares are in the first line of the section.
+- "Keyword count" is the sum of the counts in brackets in "First seen" for the listed words. The section gives it in the line of the type, with the topic count of the prompts.
+- The share of a work stream is its share in the printed ranking. The sum of the ranking holds all streams and "Other".
+- A platform is a robot or a simulator that has its own configuration project or an MR title that names it. Its `first` is the earliest MR created date or "First seen" date of it.
 
 | Type | What it means | Signals and thresholds |
 |---|---|---|
 | The Integrator | Brings robots, drivers and stacks together into one working system. | Configuration lines are 25 percent or more of the lines without assets. Commits in 15 repos or more. 3 platforms or more. |
 | The Framework Builder | Builds shared libraries that other projects use. | The top work stream is a shared library or framework, and its share is 30 percent or more. Code lines are 50 percent or more of the lines without assets. 10 or more MRs with 5 or more notes. |
 | The Conductor | Directs agents and tools more than typing code. | Prompts are 3 times the commits or more. Topics `agent`, `skill` and `llm` together are 5 percent of the prompts or more. Slash commands have 50 uses or more in total. |
-| The Field Engineer | Works at the real robot and fixes problems on site. | 5 or more top branch-days with 10 pushes or more. Keyword count of `can`, `ethercat`, `calibration` and `camera` is 5 percent of the commits or more. Struggle prompts are 15 percent of the prompts or more. |
+| The Field Engineer | Works at the real robot and fixes problems on site. | 5 or more branch-days with 10 pushes or more. Keyword count of `can`, `ethercat`, `calibration` and `camera` is 5 percent of the commits or more. Struggle prompts are 15 percent of the prompts or more. |
 | The Control Tuner | Tunes controllers and motion. | Keyword count of `controller`, `force`, `admittance`, `impedance`, `mpc` and `trajectory` is 10 percent of the commits or more. The same topics are 10 percent of the prompts or more. |
 | The Eye | Works on perception and calibration. | Keyword count of `perception`, `camera`, `yolo`, `pointcloud`, `handeye` and `calibration` is 10 percent of the commits or more. The same topics are 10 percent of the prompts or more. |
-| The Simulator | Builds simulation scenes and assets. | Lines with assets are 3 times the lines without assets or more. An asset extension (`.usd`, `.usda`, `.obj`, `.stl`, `.dae`) is first in "File extensions". A simulation work stream has a share of 20 percent or more. |
+| The Simulator | Builds simulation scenes and assets. | Lines with assets are 3 times the lines without assets or more. An asset extension (`.usd`, `.usda`, `.obj`, `.stl`, `.dae`) is the first extension of all lines. A simulation work stream has a share of 20 percent or more. |
 | The Gatekeeper | Reviews the work of others. | MRs reviewed are half of MRs opened or more. |
 | The Janitor | Cleans, fixes and removes. | Fix, Remove, Update or Clean is the first word in `first_words` of "Records". Fix-like push titles are 30 percent of all push titles or more. Deleted lines are half of the added lines or more, without assets. |
 | The Explorer | Tries many topics and platforms. | Commits in 30 repos or more. No work stream has a share of 30 percent or more. First dates in "First seen" are in 9 different months or more. |
 
 How to pick:
 
-1. A type fits when 2 of its signals reach their thresholds. A type with one signal fits when that signal reaches its threshold.
-2. The margin of a signal is (value - threshold) / threshold. Example: reviewed is 0.8 of opened, the threshold is 0.5, so the margin is 0.6. For a "no ... 30 percent or more" signal, the margin is (threshold - value) / threshold.
+1. A type fits when 2 of its signals reach their thresholds. A type that has only one signal in the table (The Gatekeeper) fits when that one signal reaches its threshold.
+2. The margin of a signal is (value - threshold) / threshold. Example: reviewed is 0.8 of opened, the threshold is 0.5, so the margin is 0.6. For a "no ... 30 percent or more" signal, the margin is (threshold - value) / threshold. A yes-or-no signal has the margin 0 when it is reached. When it is not reached, it has no margin.
 3. The margin of a type is the largest margin of its signals.
 4. When two types or more fit, pick the type with the largest margin. Put the second type in a chip.
 5. When no type fits, pick the type with the largest margin.
@@ -244,6 +247,7 @@ Put facts with numbers in the chips, for example "60 repos". Put 3 to 5 topic wo
 
 2. If it stops with "story.json is not valid", correct each listed error. Run it again.
    If it prints "active days are in projects without a work stream", add patterns for the listed projects to the work streams in `story.json`. Run it again.
+   With work streams, it prints the work stream ranking: the active days and the share of each stream and of "Other". Check the developer type with these shares. If the type changes, correct `developer_type` in `story.json` and run the generator again.
 3. Note the number of cards N from the line "Wrote ... with N cards."
 4. Render each card to a PNG in the static mode. Use `google-chrome`, `chromium`, `chromium-browser` or `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"`, whichever exists:
 
@@ -284,6 +288,7 @@ Tell the person:
 - The limits: uncommitted work does not count, lines come from the local clones only, top projects count active days and not working time, the prompt history starts at its first entry.
 - The privacy note: the page can show client project names, and the person decides who sees it.
 - The paths of `OUT/poster.png` and `OUT/poster_safe.png`. Tell the person that `poster_safe.png` holds no project names.
+- The cache: `OUT/cache/` holds raw API replies. The person can delete it when they need no new run. Do not delete it for them.
 
 ## Questions you can expect
 

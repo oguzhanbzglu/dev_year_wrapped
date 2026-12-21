@@ -50,7 +50,7 @@ The generator stops with a list of errors when the file breaks a rule. It does n
 | `milestones[].text` | string, required | 70 characters | The milestone. |
 | `struggles` | list | 3 items | "Where it hurt" card, one block for each item. |
 | `struggles[].title` | string, required | 32 characters | Block heading. |
-| `struggles[].text` | string, required | 240 characters | Block text. Numbers in it show in bold. |
+| `struggles[].text` | string, required | 240 characters | Block text in normal weight. Each run of digits shows in bold, also inside a word such as `Q2`. The generator reads no markup. |
 | `faster` | list | 4 items | "What made you faster" card. |
 | `faster[].lead` | string, required | 40 characters | Bold lead sentence. |
 | `faster[].text` | string | 160 characters | Text after the lead. |
