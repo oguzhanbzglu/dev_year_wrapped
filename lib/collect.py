@@ -3,39 +3,51 @@
 
 Writes DIR/data.json and DIR/digest.md. Python 3 standard library only.
 External commands: git, glab, gh. Network: GET requests through `glab api` and `gh api`
-(search with -X GET, read-only GraphQL). Every reply is cached in DIR/cache/, so a second run
-makes no request. Delete DIR/cache/ to fetch again.
+(search with -X GET, read-only GraphQL). Every success and every 403 or 404 reply is cached in DIR/cache/,
+so a second run asks again only for other failures. Delete DIR/cache/ to fetch again.
 
 data.json schema (all dates in the local time zone of the machine):
   meta        range, tz, hosts_used, hosts_skipped [{host, reason}], github {login}|null,
               sources {name: used bool}, identities {known, matched [{name, email(masked), count}]},
               generated, auto_keywords [str], dropped_push_events {host: {not_own, duplicate_sha, lookup_failed}},
-              network_requests, fails [str]
+              network_requests, fails [str], prompt_samples bool,
+              excluded_projects {patterns [str], matched int} (--exclude-project, no project names)
   days        {YYYY-MM-DD: {source: count}}, source = each GitLab host and "github"
   totals      contributions, by_source, active_days, longest_streak {days, end},
               busiest_day {date, count, by_source, top_repo}
   mrs         items [{kind gitlab_mr|github_pr, host, project, iid, title, state opened|merged|closed,
               created, ended, days_open, notes, squash}], totals {opened, merged, closed_without_merge,
               still_open, reviewed, reviewed_by_kind, median_days_to_merge}, slowest [10 items],
-              closed_without_merge [items], open_over_95_days {count, by_quarter}, reviewed [items]
+              closed_without_merge [items], open_over_95_days {count, by_quarter},
+              reviewed [items] (GitLab: approved or commented on by you, dated by your first such event),
+              review_requests int, review_request_items [items] (GitLab MRs with you as an assigned reviewer)
   commits     total, by_month, by_project, in_mr_lists, repos, by_source, merge_commits_left_out,
               squash_only_groups_left_out, items [{sha, date, title, parents, projects, hosts, sources,
-              merge, squash_commit, counted}] (one record for each own SHA, counted = part of total)
+              merge, squash_commit, counted}] (one record for each own SHA, counted = the one record of a group in total)
   lines       added, deleted (without assets), added_all, deleted_all (with assets), asset_extensions, asset_paths,
               by_month {month: {added, deleted, added_all, deleted_all, commits}},
               by_extension [{ext, total, q1..q4}]
-  projects    items [{host, project, events, active_days, est_days, first, last}],
-              repos [{repo, events, hosts}]
-  clock       hours [24 counts], weekdays [7 counts, Monday first], weekend_active_days
+  projects    items [{host, project, events, active_days, est_days, first, last, dates [YYYY-MM-DD]}]
+              (dates: days with a counted event or a counted commit in the project. A project with counted
+              commits and no events has events 0, active_days 0, est_days 0, first and last commit date),
+              repos [{repo, events, hosts, dates}] (two paths are one repo when they are equal after rkey, or when their
+              last parts are equal after rkey and they share an own SHA. dates: the union of the dates of its paths)
+  clock       hours [24 counts], weekdays [7 counts, Monday first], weekend_active_days,
+              commit_hours [24 counted commits by local hour], commit_grid [7 x 24, Monday first], commit_total
+  memorable   [{kind, date, value, unit, time HH:MM|null, project|null, titles [max 3]}], 0 to 6 items, kinds:
+              most_commits, longest_day (2 h or more), latest_night (22:00..04:59), earliest_morning (05:00..07:59),
+              most_merged (2 or more), most_prompts
   records     most_notes_mr, longest_wait_merge, most_pushes_branch_day, top_month_lines,
               median_month_lines, longest_mr_title, first_words
   quarters    [{label, months, commits, lines_added, mrs_opened, mrs_reviewed, prompts, mr_titles}]
   prompts     null without history, else total, skipped_personal, by_month, by_project, topics,
-              struggle_phrases, busiest_day, slash_commands, struggle_samples {month: [str]}
+              struggle_phrases, busiest_day, slash_commands, struggle_samples {month: [str]} ({} without --prompt-samples),
+              pair {per_merged_mr, streak_days, top_hour, hours [24], active_days}
   struggle    fix_titles_by_month {month: [fix, all]}, fix_samples [str], top_branch_days [items]
   first_seen  {keyword: {first, total, by_month}}
 """
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
@@ -44,6 +56,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 import urllib.parse
@@ -55,10 +68,14 @@ FIX_RE = re.compile(r'fix|revert|wip|try|debug|hack|workaround|again|temp', re.I
 STRUGGLE_RE = re.compile(r"still|again|not work|doesn.?t work|didn.?t work|broken|crash|stuck|wrong|why|error|fail", re.I)
 PERSONAL_RE = re.compile(r'bank|expense|salary|rent|tax|visa|family|insurance|invest|flight|doctor', re.I)
 MERGE_RE = re.compile(r'^Merge (branch|remote-tracking|pull request|tag)', re.I)
+# Titles of commits that a bot or a scheduled job makes under the person's account. --auto-title adds patterns.
+AUTO_TITLES = [re.compile(re.escape(t), re.I) for t in
+               ('Bump version of pre-commit hooks', '[pre-commit.ci]', 'pre-commit autoupdate', 'Auto-update pre-commit hooks')]
 ASSET = ('.obj', '.stl', '.dae', '.usd', '.usda', '.jsonl', '.ply', '.pcd', '.png', '.svg', '.lock', '.csv')
 ASSET_DIRS = ('node_modules', 'dist', 'build', 'vendor', 'third_party')
 ASSET_NAMES = ('.min.js', '.min.css', '.map', 'package-lock.json', 'yarn.lock')
-SKIP_DIRS = {'install', 'build', '.cache', 'site-packages', 'node_modules'}
+SKIP_DIRS = {'install', 'build', '.cache', 'site-packages', 'node_modules', '.local', '.cargo', '.rustup', '.npm', '.venv', 'venv',
+             '__pycache__', 'snap'}
 NOT_COUNTED = {'deleted', 'joined', 'left', 'imported'}
 KW = ['moveit', 'ikfast', 'urdf', 'xacro', 'ros2_control', 'controller', 'hardware_interface', 'behavior', 'bt', 'perception',
       'yolo', 'camera', 'calibration', 'handeye', 'force', 'admittance', 'impedance', 'mpc', 'trajectory', 'planner', 'docker',
@@ -87,6 +104,8 @@ CACHE = ''
 REQUESTS = []
 FAILS = []
 MATCHED = []  # identities with the full e-mail, for the terminal only
+EXCL_PROJECTS = []  # --exclude-project patterns
+EXCL_HIT = set()  # rkey of each project path that a pattern matched
 
 
 # ---------- helpers ----------
@@ -116,8 +135,16 @@ def mask(email):
 
 
 def rkey(name):
-    # Names that differ only by case or by - against _ are one repo.
+    # Paths that differ only by case or by - against _ are one repo.
     return name.lower().replace('-', '_')
+
+
+def skip_project(p):
+    # True when an --exclude-project pattern matches the path (fnmatch, case ignored).
+    if p and any(fnmatch.fnmatchcase(p.lower(), x.lower()) for x in EXCL_PROJECTS):
+        EXCL_HIT.add(rkey(p))
+        return True
+    return False
 
 
 def kws(text):
@@ -157,32 +184,55 @@ def errmsg(d):
     return short(d.get('_error') or d.get('error') or d.get('message') or d, 160) if isinstance(d, dict) else short(d, 160)
 
 
+def fail_text(d):
+    # GitLab and GitHub errors are a dict with only an error text. A commit also has a "message" key, so check the other keys.
+    if not isinstance(d, dict):
+        return None
+    if '_error' in d or 'error' in d:
+        return str(d.get('_error') or d.get('error'))
+    if 'message' in d and set(d) <= {'message', 'documentation_url', 'status'}:
+        return str(d['message'])
+    return None
+
+
+def keep(d):
+    # Cache a success and a failure that is final for this person (403, 404). Never cache 401, a timeout, a rate limit,
+    # a 5xx reply, "no JSON" or an OS error: the next run asks again.
+    t = fail_text(d)
+    return t is None or bool(re.search(r'\b40[34]\b', t)) and not re.search(r'\b401\b|rate limit|no JSON', t, re.I)
+
+
 def run_cached(host, path, cmd):
-    # Failures are cached too, so that a second run makes no request.
     f = cache_file(host, path)
-    if os.path.exists(f):
+    try:
         with open(f) as fh:
-            return json.load(fh)
+            d = json.load(fh)
+        if keep(d):
+            return d
+    except (OSError, ValueError):
+        pass  # a missing or broken cache file counts as missing
     REQUESTS.append(host)
     for attempt in (0, 1):
         try:
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         except (OSError, subprocess.TimeoutExpired) as e:
-            d = {'_error': short(e, 200)}
-            break
+            return {'_error': short(e, 200)}
         if r.returncode == 0:
             try:
                 d = json.loads(r.stdout)
             except json.JSONDecodeError as e:
-                d = {'_error': f'no JSON: {e}'}
+                return {'_error': f'no JSON: {e}'}
             break
         d = {'_error': short(r.stderr or r.stdout, 200)}
         if attempt == 0 and 'rate limit' in d['_error'].lower():
             time.sleep(61)
             continue
         break
-    with open(f, 'w') as fh:
-        json.dump(d, fh)
+    if keep(d):
+        fd, tmp = tempfile.mkstemp(dir=CACHE, suffix='.tmp')
+        with os.fdopen(fd, 'w') as fh:
+            json.dump(d, fh)
+        os.replace(tmp, f)
     return d
 
 
@@ -199,7 +249,10 @@ def paged(host, path, cap=100):
     for page in range(1, cap + 1):
         d = gl(host, f'{path}&per_page=100&page={page}')
         if not isinstance(d, list):
-            raise RuntimeError(errmsg(d))
+            if page == 1:
+                raise RuntimeError(errmsg(d))
+            FAILS.append(f'{host} {path}: page {page} failed ({errmsg(d)}), kept {len(out)} items, the list is not complete')
+            return out
         out += d
         if len(d) < 100:
             return out
@@ -354,7 +407,7 @@ class Commits:
         self.c = {}
 
     def add(self, sha, d, title, parents, name, email, host, proj, src, files=None, force=False):
-        if not (force or self.ident.own(name, email)) or self.ident.excluded(name, email):
+        if skip_project(proj) or not (force or self.ident.own(name, email)) or self.ident.excluded(name, email):
             return
         dd = local(d)
         if not self.start <= dd.date() <= self.end:
@@ -362,7 +415,8 @@ class Commits:
         if force:
             self.ident.matched[(name, email or '')] += 1
         r = self.c.setdefault(sha, {'sha': sha, 'date': dd.isoformat(), 'title': title, 'parents': parents,
-                                    'hosts': set(), 'projects': set(), 'sources': set(), 'files': None})
+                                    'hosts': set(), 'projects': set(), 'sources': set(), 'files': None, 'pairs': set()})
+        r['pairs'].add((host, proj))
         r['hosts'].add(host)
         r['projects'].add(proj)
         r['sources'].add(src)
@@ -372,14 +426,19 @@ class Commits:
             r['files'] = files
 
 
-def find_repos(root, depth=5):
+def find_repos(root, depth=8, exclude=()):
+    # depth: folder levels below root. A path that contains an exclude text (case ignored) is not scanned.
     repos = []
     root = os.path.abspath(root)
+    ex = [x.lower() for x in exclude if x]
     for dirpath, dirnames, filenames in os.walk(root):
+        if any(x in dirpath.lower() for x in ex):
+            dirnames[:] = []
+            continue
         level = dirpath[len(root):].count(os.sep)
         if '.git' in dirnames or '.git' in filenames:
             repos.append(dirpath)
-        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and d != '.git'] if level < depth - 1 else []
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and d != '.git'] if level < depth else []
     return sorted(repos)
 
 
@@ -389,8 +448,8 @@ def origin(repo):
     return (m.group(1), m.group(2)) if m else ('none', os.path.basename(repo))
 
 
-def scan_local(C, root, since):
-    repos = find_repos(root)
+def scan_local(C, root, since, depth=8, exclude=()):
+    repos = find_repos(root, depth, exclude)
     fmt = '--pretty=format:@@%H%x1f%P%x1f%aI%x1f%an%x1f%ae%x1f%s'
     for repo in repos:
         h, p = origin(repo)
@@ -489,7 +548,7 @@ def collect(args):
     for s in skipped:
         print(f'skip {s["host"]}: {s["reason"]}')
     C = Commits(ident, start, end)
-    nrepos = scan_local(C, args.scan_root, (start - timedelta(days=60)).isoformat())
+    nrepos = scan_local(C, args.scan_root, (start - timedelta(days=60)).isoformat(), args.scan_depth, args.exclude_path)
     if not used and not login and not C.c:
         sys.exit('No data source works and no own local commit was found.\n'
                  'Log in to your GitLab with `glab auth login --hostname <host>` and/or to GitHub with `gh auth login`,\n'
@@ -501,7 +560,7 @@ def collect(args):
     mr_before = f'&created_before={(end + timedelta(days=2)).isoformat()}T00:00:00Z' if end < today else ''
     in_range = lambda dt: start <= dt.date() <= end
 
-    events, mrs, reviewed, sq = [], [], [], {}  # sq: squash commit SHA of an own squash-merged MR -> its source SHAs
+    events, mrs, reviewed, requests, sq = [], [], [], [], {}  # sq: squash commit SHA of an own squash-merged MR -> its source SHAs
     for h in used:
         me = users[h]['username']
         try:
@@ -517,7 +576,7 @@ def collect(args):
         try:
             rv = paged(h, f'merge_requests?scope=all&reviewer_username={me}&created_after={mr_after}{mr_before}')
         except RuntimeError as e:
-            FAILS.append(f'{h} reviewed MRs: {e}')
+            FAILS.append(f'{h} review requests: {e}')
             rv = []
         ev = [e for e in ev if in_range(local(e['created_at']))]
         own = [m for m in own if in_range(local(m['created_at']))]
@@ -527,34 +586,47 @@ def collect(args):
             pname[pid] = d.get('path_with_namespace') if isinstance(d, dict) and not is_err(d) else f'id:{pid}'
         for e in ev:
             e['_h'], e['_d'], e['_p'] = h, local(e['created_at']), pname.get(e.get('project_id'), '-')
+        ev = [e for e in ev if not skip_project(e['_p'])]
         events += ev
         for m in own:
             m['_p'] = m.get('references', {}).get('full', '').split('!')[0] or pname.get(m['project_id'], f'id:{m["project_id"]}')
+        own = [m for m in own if not skip_project(m['_p'])]
+        for m in own:
             if m.get('squash') and m['state'] == 'merged' and m.get('squash_commit_sha'):
                 sq[m['squash_commit_sha']] = []
             mrs.append(mr_item('gitlab_mr', h, m['_p'], m['iid'], m['title'], m['state'], m['created_at'],
                                m.get('merged_at') or m.get('closed_at'), m.get('user_notes_count', 0), m.get('squash'), now))
         for m in rv:
-            if m.get('author', {}).get('username') != me and in_range(local(m['created_at'])):
-                reviewed.append({'kind': 'gitlab_mr', 'host': h, 'project': m.get('references', {}).get('full', '').split('!')[0],
+            rp = m.get('references', {}).get('full', '').split('!')[0]
+            if m.get('author', {}).get('username') != me and in_range(local(m['created_at'])) and not skip_project(rp):
+                requests.append({'kind': 'gitlab_mr', 'host': h, 'project': rp,
                                  'title': m['title'], 'created': local(m['created_at']).isoformat()})
-        gitlab_commits(C, h, pids, pname, ident.author_tokens(), start, end + timedelta(days=1))
+        reviewed += [r for r in gitlab_reviewed(h, me, ev, own + rv, pname) if not skip_project(r['project'])]
+        # The query takes UTC midnights. One more day on each side keeps commits of the first and last local hours.
+        gitlab_commits(C, h, [p for p in pids if not skip_project(pname[p])], pname, ident.author_tokens(),
+                       start - timedelta(days=1), end + timedelta(days=2))
         mr_commit_lists(C, h, own, sq)
 
     calendar = Counter()
     gh_meta = None
     if login:
-        q = f'author:{login} type:pr created:{start}..{end}'
+        # GitHub search dates are UTC days. One more day on each side, then the local filter.
+        wide = f'{start - timedelta(days=1)}..{end + timedelta(days=1)}'
+        q = f'author:{login} type:pr created:{wide}'
         for it in github_search('issues', q)[0]:
             repo = '/'.join(it['repository_url'].split('/')[-2:])
+            if not in_range(local(it['created_at'])) or skip_project(repo):
+                continue
             merged = (it.get('pull_request') or {}).get('merged_at')
             state = 'merged' if merged else 'opened' if it['state'] == 'open' else 'closed'
             mrs.append(mr_item('github_pr', 'github.com', repo, it['number'], it['title'], state, it['created_at'],
                                merged or it.get('closed_at'), it.get('comments', 0), None, now))
-        for it in github_search('issues', f'reviewed-by:{login} -author:{login} type:pr created:{start}..{end}')[0]:
+        for it in github_search('issues', f'reviewed-by:{login} -author:{login} type:pr created:{wide}')[0]:
+            if not in_range(local(it['created_at'])) or skip_project('/'.join(it['repository_url'].split('/')[-2:])):
+                continue
             reviewed.append({'kind': 'github_pr', 'host': 'github.com', 'project': '/'.join(it['repository_url'].split('/')[-2:]),
                              'title': it['title'], 'created': local(it['created_at']).isoformat()})
-        items, total = github_search('commits', f'author:{login} author-date:{start}..{end}')
+        items, total = github_search('commits', f'author:{login} author-date:{wide}')
         for i in items:
             c = i['commit']
             C.add(i['sha'], c['author']['date'], c['message'].split('\n')[0], len(i.get('parents') or []) or None,
@@ -574,7 +646,36 @@ def collect(args):
             s = e + timedelta(days=1)
         gh_meta = {'login': login, 'commit_search_total': total, 'commit_search_read': len(items)}
 
-    return build(args, start, end, now, ident, used, skipped, gh_meta, C, events, mrs, reviewed, sq, calendar, nrepos)
+    return build(args, start, end, now, ident, used, skipped, gh_meta, C, events, mrs, reviewed, requests, sq, calendar, nrepos)
+
+
+def gitlab_reviewed(h, me, ev, known, pname):
+    # An MR of another author counts as reviewed when an own event approves it or comments on it. The date is the first such event.
+    first = {}
+    for e in sorted(ev, key=lambda e: e['created_at']):
+        note = e.get('note') or {}
+        if e['action_name'] == 'approved' and e.get('target_type') == 'MergeRequest':
+            k = (e['project_id'], e['target_iid'])
+        elif e['action_name'] == 'commented on' and note.get('noteable_type') == 'MergeRequest':
+            k = (e['project_id'], note['noteable_iid'])
+        else:
+            continue
+        first.setdefault(k, e)
+    author = {(m['project_id'], m['iid']): m for m in known}
+    # Only MRs that are in no list read before need one request each for the author.
+    miss = sorted(k for k in first if k not in author)
+    for k, d in zip(miss, pmap(lambda k: gl(h, f'projects/{k[0]}/merge_requests/{k[1]}'), miss)):
+        if isinstance(d, dict) and 'author' in d:
+            author[k] = d
+        else:
+            FAILS.append(f'{h} MR {pname.get(k[0], k[0])}!{k[1]}: {errmsg(d)}, left out of reviewed')
+    out = []
+    for k, e in first.items():
+        m = author.get(k)
+        if m and (m.get('author') or {}).get('username') != me:
+            out.append({'kind': 'gitlab_mr', 'host': h, 'project': pname.get(k[0], f'id:{k[0]}'), 'title': m.get('title') or e.get('target_title'),
+                        'created': local(e['created_at']).isoformat()})
+    return out
 
 
 
@@ -584,6 +685,17 @@ def mr_item(kind, host, project, iid, title, state, created, ended, notes, squas
     return {'kind': kind, 'host': host, 'project': project, 'iid': iid, 'title': title, 'state': state,
             'created': c.isoformat(), 'ended': e.isoformat() if e else None,
             'days_open': round(((e or now) - c).total_seconds() / 86400, 1), 'notes': notes or 0, 'squash': squash}
+
+
+def auto_pattern(s):
+    try:
+        return re.compile(s, re.I)
+    except re.error as e:
+        raise argparse.ArgumentTypeError(f'not a valid regular expression: {e}')
+
+
+def is_auto(title):
+    return any(p.match((title or '').strip()) for p in AUTO_TITLES)
 
 
 def head_is_own(C, ident, own_shas, e):
@@ -598,7 +710,7 @@ def head_is_own(C, ident, own_shas, e):
     return 'own' if ident.own(d['author_name'], d['author_email'], count=False) else 'not_own'
 
 
-def build(args, start, end, now, ident, used, skipped, gh_meta, C, events, mrs, reviewed, sq, calendar, nrepos):
+def build(args, start, end, now, ident, used, skipped, gh_meta, C, events, mrs, reviewed, requests, sq, calendar, nrepos):
     months = []
     m = date(start.year, start.month, 1)
     while m <= end:
@@ -617,14 +729,40 @@ def build(args, start, end, now, ident, used, skipped, gh_meta, C, events, mrs, 
     for c in allc:
         if not c['merge']:
             groups[(c['date'][:19], c['title'].strip())].append(c)
+    # An automatic commit is not the person's work. It stays in the items with auto true and counted false.
     real = {k: g for k, g in groups.items() if not all(c['sha'] in sq for c in g)}
+    auto_keys = {k for k in real if is_auto(k[1])}
+    real = {k: g for k, g in real.items() if k not in auto_keys}
+    auto_shas = {c['sha'] for c in allc if is_auto(c['title'])}
     own_shas = set(C.c) | set(sq)
+    # One record of each kept group is counted: the one with a file list first, then the oldest SHA.
+    counted_rec = {k: min(g, key=lambda c: (c['files'] is None, c['date'], c['sha'])) for k, g in real.items()}
+    counted_shas = {c['sha'] for c in counted_rec.values()}
+
+    # Two project paths are one repository when their full paths are equal after rkey, or when their last parts are
+    # equal after rkey and they share an own commit SHA. A shared SHA alone is not enough: a repository split from
+    # another one keeps the old SHAs.
+    par = {}
+
+    def repo(p):
+        k = rkey(p)
+        while par.setdefault(k, k) != k:
+            k = par[k]
+        return k
+    for c in allc:
+        same_last = defaultdict(set)
+        for p in c['projects']:
+            same_last[rkey(p.split('/')[-1])].add(repo(p))
+        for ks in same_last.values():
+            ks = sorted(ks)
+            for k in ks[1:]:
+                par[k] = ks[0]
 
     # events: own pushes only, one count per head SHA, deleted/joined/left/imported out
     events = sorted([e for e in events if e['action_name'] not in NOT_COUNTED], key=lambda e: e['_d'])
-    pushes = [e for e in events if e['action_name'].startswith('pushed') and e.get('push_data')]
+    pushes = [e for e in events if e['action_name'].startswith('pushed')]  # head_is_own drops a push without push_data or commit_to
     verdict = dict(zip(map(id, pushes), pmap(lambda e: head_is_own(C, ident, own_shas, e), pushes)))
-    dropped = {h: Counter({'not_own': 0, 'duplicate_sha': 0, 'lookup_failed': 0}) for h in used}
+    dropped = {h: Counter({'not_own': 0, 'duplicate_sha': 0, 'lookup_failed': 0, 'auto': 0}) for h in used}
     counted, heads = [], set()
     for e in events:
         if id(e) in verdict:
@@ -633,6 +771,9 @@ def build(args, start, end, now, ident, used, skipped, gh_meta, C, events, mrs, 
                 dropped[e['_h']][v] += 1
                 continue
             sha = e['push_data']['commit_to']
+            if sha in auto_shas or is_auto(e['push_data'].get('commit_title')):
+                dropped[e['_h']]['auto'] += 1
+                continue
             if sha in heads:
                 dropped[e['_h']]['duplicate_sha'] += 1
                 continue
@@ -682,7 +823,8 @@ def build(args, start, end, now, ident, used, skipped, gh_meta, C, events, mrs, 
         'slowest': sorted([r for r in mrs if r['state'] in ('merged', 'opened')], key=lambda r: -r['days_open'])[:10],
         'closed_without_merge': [r for r in mrs if r['state'] == 'closed'],
         'open_over_95_days': {'count': len(long_open), 'by_quarter': dict(Counter(f'Q{qof[r["created"][:7]] + 1}' for r in long_open if r['created'][:7] in qof))},
-        'reviewed': reviewed}
+        'reviewed': reviewed,
+        'review_requests': len(requests), 'review_request_items': requests}
 
     # commits section
     def gproj(g):
@@ -692,26 +834,30 @@ def build(args, start, end, now, ident, used, skipped, gh_meta, C, events, mrs, 
     bp, bpn = Counter(), {}  # the first spelling in date order is the display name
     for _, g in sorted(real.items()):
         p = gproj(g)
-        bpn.setdefault(rkey(p), p)
-        bp[rkey(p)] += 1
+        bpn.setdefault(repo(p), p)
+        bp[repo(p)] += 1
     commits = {'total': len(real), 'by_month': dict(sorted(cm.items())),
                'by_project': {bpn[x]: v for x, v in bp.most_common()},
                'in_mr_lists': sum(any('mr' in c['sources'] for c in g) for g in real.values()),
-               'repos': len({rkey(p.split('/')[-1]) for g in real.values() for c in g for p in c['projects']}),
+               'repos': len({repo(p) for g in real.values() for c in g for p in c['projects']}),
                'by_source': dict(Counter(s for g in real.values() for s in set().union(*(c['sources'] for c in g))).most_common()),
                'unique_shas_no_merge': sum(len(g) for g in groups.values()),
                'merge_commits_left_out': sum(c['merge'] for c in allc),
-               'squash_only_groups_left_out': len(groups) - len(real),
+               'squash_only_groups_left_out': len(groups) - len(real) - len(auto_keys), 'auto_left_out': len(auto_keys),
                'items': [{'sha': c['sha'], 'date': c['date'], 'title': c['title'], 'parents': c['parents'], 'projects': sorted(c['projects']),
                           'hosts': sorted(c['hosts']), 'sources': sorted(c['sources']), 'merge': c['merge'], 'squash_commit': c['sha'] in sq,
-                          'counted': not c['merge'] and (c['date'][:19], c['title'].strip()) in real} for c in sorted(allc, key=lambda c: c['date'])]}
+                          'auto': c['sha'] in auto_shas, 'counted': c['sha'] in counted_shas} for c in sorted(allc, key=lambda c: c['date'])]}
+    assert sum(c['counted'] for c in commits['items']) == commits['total']
+    # counted commits in local time order: (local datetime, record, project of the group)
+    cc = sorted(((datetime.fromisoformat(counted_rec[k]['date']), counted_rec[k], gproj(g)) for k, g in real.items()),
+                key=lambda x: (x[0], x[1]['sha']))
 
     # lines from local numstat, one commit per group. A squash commit counts only when no source commit of its MR has numstat.
     lm = defaultdict(Counter)
     ext = defaultdict(Counter)
     for k, g in groups.items():
         files = next((c['files'] for c in g if c['files'] is not None), None)
-        if files is None or k not in real and any(C.c.get(x, {}).get('files') is not None for c in g for x in sq.get(c['sha'], [])):
+        if files is None or k in auto_keys or k not in real and any(C.c.get(x, {}).get('files') is not None for c in g for x in sq.get(c['sha'], [])):
             continue
         mm = k[0][:7]
         lm[mm]['commits'] += 1
@@ -741,20 +887,45 @@ def build(args, start, end, now, ident, used, skipped, gh_meta, C, events, mrs, 
     pev = defaultdict(list)
     for e in counted:
         pev[(e['_h'], e['_p'])].append(e['_d'].date())
-    rep, rh, rname = Counter(), defaultdict(set), {}
+    cdates, chost = defaultdict(set), defaultdict(Counter)  # rkey of a path -> dates and (host, path) of its counted commits
+    for dt, c, _ in cc:
+        for h, p in c['pairs']:
+            cdates[rkey(p)].add(dt.date())
+            chost[rkey(p)][(h.replace('local:', ''), p)] += 1
+    items = [{'host': h, 'project': p, 'events': len(ds), 'active_days': len(set(ds)), 'est_days': round(est[(h, p)], 2),
+              'first': min(ds).isoformat(), 'last': max(ds).isoformat(), 'dates': sorted({x.isoformat() for x in set(ds) | cdates[rkey(p)]})}
+             for (h, p), ds in sorted(pev.items(), key=lambda x: -est[x[0]])]
+    for k in sorted(set(cdates) - {rkey(p) for _, p in pev}, key=lambda k: (-len(cdates[k]), k)):
+        (h, p), _ = max(sorted(chost[k].items()), key=lambda x: x[1])
+        ds = sorted(x.isoformat() for x in cdates[k])
+        items.append({'host': h, 'project': p, 'events': 0, 'active_days': 0, 'est_days': 0, 'first': ds[0], 'last': ds[-1], 'dates': ds})
+    assert all(start.isoformat() <= x <= end.isoformat() for it in items for x in it['dates'])
+    rep, rh, rname, rdates = Counter(), defaultdict(set), {}, defaultdict(set)
     for e in counted:
-        r = e['_p'].split('/')[-1]
-        rname.setdefault(rkey(r), r)
-        rep[rkey(r)] += 1
-        rh[rkey(r)].add(e['_h'])
-    projects = {'items': [{'host': h, 'project': p, 'events': len(ds), 'active_days': len(set(ds)), 'est_days': round(est[(h, p)], 2),
-                           'first': min(ds).isoformat(), 'last': max(ds).isoformat()}
-                          for (h, p), ds in sorted(pev.items(), key=lambda x: -est[x[0]])],
-                'repos': [{'repo': rname[r], 'events': n, 'hosts': sorted(rh[r])} for r, n in rep.most_common()]}
+        r = repo(e['_p'])
+        rname.setdefault(r, e['_p'])
+        rep[r] += 1
+        rh[r].add(e['_h'])
+    for it in items:
+        r = repo(it['project'])
+        rname.setdefault(r, it['project'])
+        rh[r].add(it['host'])
+        rdates[r] |= set(it['dates'])
+    # The display name is the last path part, or the full path when two repositories have the same last part.
+    same = Counter(rkey(p.split('/')[-1]) for p in rname.values())
+    rname = {r: p.split('/')[-1] if same[rkey(p.split('/')[-1])] == 1 else p for r, p in rname.items()}
+    projects = {'items': items,
+                'repos': [{'repo': rname[r], 'events': rep[r], 'hosts': sorted(rh[r]), 'dates': sorted(rdates[r])}
+                          for r in [r for r, _ in rep.most_common()] + sorted(set(rname) - set(rep), key=lambda r: (-len(rdates[r]), r))]}
 
+    grid = [[0] * 24 for _ in range(7)]
+    for dt, _, _ in cc:
+        grid[dt.weekday()][dt.hour] += 1
     clock = {'hours': [sum(1 for e in counted if e['_d'].hour == h) for h in range(24)],
              'weekdays': [sum(1 for e in counted if e['_d'].weekday() == i) for i in range(7)],
-             'weekend_active_days': sum(1 for k, n in tot.items() if n and date.fromisoformat(k).weekday() >= 5)}
+             'weekend_active_days': sum(1 for k, n in tot.items() if n and date.fromisoformat(k).weekday() >= 5),
+             'commit_hours': [sum(g[h] for g in grid) for h in range(24)], 'commit_grid': grid, 'commit_total': len(cc)}
+    assert sum(clock['commit_hours']) == clock['commit_total'] == commits['total'] and len(grid) == 7
 
     # records
     bd = Counter((e['_h'], e['_p'], e['push_data'].get('ref'), e['_d'].date().isoformat()) for e in cpush)
@@ -777,6 +948,9 @@ def build(args, start, end, now, ident, used, skipped, gh_meta, C, events, mrs, 
 
     # prompts
     prompts = None if args.no_prompts else load_prompts(args, start, end)
+    if prompts:
+        prompts['pair']['per_merged_mr'] = round(prompts['total'] / len(mg), 1) if mg else None
+    memorable = find_memorable(cc, mg, prompts, start, end)
 
     quarters = []
     for i, p in enumerate(periods):
@@ -816,10 +990,65 @@ def build(args, start, end, now, ident, used, skipped, gh_meta, C, events, mrs, 
                            'matched': [{'name': n, 'email': e, 'count': k} for (n, e), k in masked.most_common()]},
             'generated': now.isoformat(timespec='seconds'), 'auto_keywords': auto,
             'dropped_push_events': {h: dict(c) for h, c in dropped.items()},
-            'network_requests': len(REQUESTS), 'fails': FAILS}
+            'network_requests': len(REQUESTS), 'fails': FAILS, 'prompt_samples': args.prompt_samples,
+            'excluded_projects': {'patterns': EXCL_PROJECTS, 'matched': len(EXCL_HIT)}}
     return {'meta': meta, 'days': days, 'totals': totals, 'mrs': mrs_sec, 'commits': commits, 'lines': lines,
-            'projects': projects, 'clock': clock, 'records': records, 'quarters': quarters, 'prompts': prompts,
+            'projects': projects, 'clock': clock, 'memorable': memorable, 'records': records, 'quarters': quarters, 'prompts': prompts,
             'struggle': struggle, 'first_seen': first_seen}
+
+
+def find_memorable(cc, mg, prompts, start, end):
+    # cc: counted commits as (local datetime, record, project) in time order. mg: merged own MRs and PRs.
+    out = []
+
+    def add(kind, d, value, unit, t, project, titles):
+        out.append({'kind': kind, 'date': d.isoformat(), 'value': value, 'unit': unit, 'time': t, 'project': project,
+                    'titles': list(dict.fromkeys(titles))[:3]})
+
+    def top(xs):
+        cnt = Counter(xs)
+        return max(sorted(cnt), key=cnt.get) if cnt else None
+    byd = defaultdict(list)
+    for x in cc:
+        byd[x[0].date()].append(x)
+    if byd:
+        d = max(sorted(byd), key=lambda d: len(byd[d]))
+        add('most_commits', d, len(byd[d]), 'commits', None, top(p for _, _, p in byd[d]), [c['title'] for _, c, _ in byd[d]])
+    # A title that occurs 3 times or more is routine ("run precommit"). Routine commits do not mark a day or a time.
+    tc = Counter(c['title'] for _, c, _ in cc)
+    fresh = [x for x in cc if tc[x[1]['title']] < 3]
+    byf = defaultdict(list)
+    for x in fresh:
+        byf[x[0].date()].append(x)
+    span = {d: (xs[-1][0] - xs[0][0]).total_seconds() for d, xs in byf.items() if len(byd[d]) >= 3}
+    if span:
+        d = max(sorted(span), key=span.get)
+        if span[d] >= 7200:
+            xs = byf[d]
+            add('longest_day', d, round(span[d] / 3600, 1), 'h', xs[-1][0].strftime('%H:%M'), top(p for _, _, p in xs),
+                [xs[0][1]['title'], xs[-1][1]['title']])
+    mins = lambda dt: dt.hour * 60 + dt.minute
+    night = [x for x in fresh if mins(x[0]) >= 22 * 60 or mins(x[0]) < 5 * 60]
+    if night:  # a time after midnight is later than a time before midnight
+        dt, c, p = max(night, key=lambda x: ((mins(x[0]) - 12 * 60) % 1440, x[0]))
+        add('latest_night', dt.date(), None, None, dt.strftime('%H:%M'), p, [c['title']])
+    morning = [x for x in fresh if 5 * 60 <= mins(x[0]) < 8 * 60]
+    if morning:
+        dt, c, p = min(morning, key=lambda x: (mins(x[0]), x[0]))
+        add('earliest_morning', dt.date(), None, None, dt.strftime('%H:%M'), p, [c['title']])
+    md = defaultdict(list)
+    for r in mg:
+        if r['ended'] and start.isoformat() <= r['ended'][:10] <= end.isoformat():
+            md[r['ended'][:10]].append(r)
+    if md:
+        d = max(sorted(md), key=lambda d: len(md[d]))
+        if len(md[d]) >= 2:
+            add('most_merged', date.fromisoformat(d), len(md[d]), 'MRs merged', None, top(r['project'] for r in md[d]), [r['title'] for r in md[d]])
+    b = (prompts or {}).get('busiest_day')
+    if b:
+        add('most_prompts', date.fromisoformat(b['date']), b['prompts'], 'prompts', None, None, [])
+    assert len(out) <= 6 and all(start.isoformat() <= x['date'] <= end.isoformat() for x in out)
+    return out
 
 
 def load_prompts(args, start, end):
@@ -852,13 +1081,20 @@ def load_prompts(args, start, end):
             kwm[k][mon(p['d'])] += 1
     sl = defaultdict(Counter)
     for p in ps:
-        if p['t'].startswith('/'):
+        # Without --prompt-samples only real command names count: a pasted path is prompt text.
+        if p['t'].startswith('/') and (args.prompt_samples or re.match(r'/[A-Za-z][\w:.-]*(\s|$)', p['t'])):
             sl[p['t'].split()[0][:40]][mon(p['d'])] += 1
     pday = Counter(p['d'].date().isoformat() for p in ps).most_common(1)
     samples = {}
-    for mm, x in sorted(bym.items()):
+    for mm, x in sorted(bym.items()) if args.prompt_samples else ():
         s = [p for p in x if STRUGGLE_RE.search(p['t']) and not p['t'].startswith('/')]
         samples[mm] = [f'{p["d"].date()} {p["p"].split("/")[-1]}: {short(p["t"])}' for p in s[::max(1, len(s) // 8)][:8]]
+    pdays = sorted({p['d'].date() for p in ps})
+    hours = [sum(1 for p in ps if p['d'].hour == h) for h in range(24)]
+    streak = best = 0
+    for i, d in enumerate(pdays):
+        streak = streak + 1 if i and (d - pdays[i - 1]).days == 1 else 1
+        best = max(best, streak)
     return {'total': len(ps), 'skipped_personal': skipped,
             'by_month': {mm: {'prompts': len(x), 'active_days': len({p['d'].date() for p in x}), 'projects': len({p['p'] for p in x}),
                               'median_len': med([len(p['t']) for p in x]), 'struggle': sum(1 for p in x if STRUGGLE_RE.search(p['t']))}
@@ -871,7 +1107,9 @@ def load_prompts(args, start, end):
             'busiest_day': {'date': pday[0][0], 'prompts': pday[0][1]} if pday else None,
             'slash_commands': [{'command': c, 'total': sum(v.values()), 'by_month': dict(sorted(v.items()))}
                                for c, v in sorted(sl.items(), key=lambda x: -sum(x[1].values()))[:30]],
-            'struggle_samples': samples}
+            'struggle_samples': samples,
+            'pair': {'per_merged_mr': None, 'streak_days': best, 'top_hour': hours.index(max(hours)) if ps else None,
+                     'hours': hours, 'active_days': len(pdays)}}
 
 
 # ---------- digest ----------
@@ -881,7 +1119,10 @@ def digest(D):
          '- Sources used: ' + (', '.join(k for k, v in M['sources'].items() if v) or 'none'),
          '- Sources missing: ' + (', '.join([f'{s["host"]} ({s["reason"]})' for s in M['hosts_skipped']]
                                             + ([] if M['sources']['prompts'] else ['prompt history'])) or 'none'),
-         f'- Local repos scanned: {M["local_repos_scanned"]}. Network requests in this run: {M["network_requests"]}.', '']
+         f'- Local repos scanned: {M["local_repos_scanned"]}. Network requests in this run: {M["network_requests"]}.',
+         '- Prompt samples: ' + ('on (--prompt-samples), the prompt section shows prompt text.' if M['prompt_samples']
+                                 else 'off, this file and data.json hold no prompt text.'),
+         f'- Excluded projects: {M["excluded_projects"]["patterns"] or "none"} ({M["excluded_projects"]["matched"]} matched).', '']
 
     def tab(head, rows):
         L.append('| ' + ' | '.join(head) + ' |')
@@ -915,15 +1156,28 @@ def digest(D):
     tab(['quarter', 'months', 'commits', 'lines +', 'MRs', 'reviewed', 'prompts'],
         [[q['label'], f'{q["months"][0]}..{q["months"][-1]}' if q['months'] else '-', q['commits'], q['lines_added'], q['mrs_opened'],
           q['mrs_reviewed'], q['prompts']] for q in D['quarters']])
-    L.append('## Projects (top 25 by estimated days)')
-    tab(['host', 'project', 'events', 'active days', 'est. days', 'first', 'last'],
-        [[p['host'], p['project'], p['events'], p['active_days'], p['est_days'], p['first'], p['last']] for p in D['projects']['items'][:25]])
+    L.append('## Projects (top 25 by estimated days, dates = days with an event or a counted commit)')
+    tab(['host', 'project', 'events', 'active days', 'dates', 'est. days', 'first', 'last'],
+        [[p['host'], p['project'], p['events'], p['active_days'], len(p.get('dates', [])), p['est_days'], p['first'], p['last']]
+         for p in D['projects']['items'][:25]])
     rest = D['projects']['items'][25:]
     if rest:
-        L.append(f'- Other projects ({len(rest)}, path events): ' + ', '.join(f'{p["project"]} {p["events"]}' for p in rest))
+        L.append(f'- Other projects ({len(rest)}, path events/dates): ' + ', '.join(f'{p["project"]} {p["events"]}/{len(p.get("dates", []))}' for p in rest))
+    nev = [p for p in D['projects']['items'] if not p['events']]
+    if nev:
+        L.append(f'- Projects with commits and no events ({len(nev)}, path dates): ' + ', '.join(f'{p["project"]} {len(p["dates"])}' for p in nev))
     L.append('- Top repos (merged over hosts): ' + ', '.join(f'{r["repo"]} {r["events"]}' for r in D['projects']['repos'][:10]))
     L.append('- Commits by project: ' + ', '.join(f'{k} {v}' for k, v in list(D['commits']['by_project'].items())[:12]))
     L.append(f'- Clock (hours 0..23): {D["clock"]["hours"]}. Weekdays Mon..Sun: {D["clock"]["weekdays"]}. Weekend active days: {D["clock"]["weekend_active_days"]}.')
+    K = D.get('clock', {})
+    ch = K.get('commit_hours')
+    if ch and sum(ch):
+        top3 = sorted(range(24), key=lambda h: (-ch[h], h))[:3]
+        hs = [h for h in range(24) for _ in range(ch[h])]
+        L.append(f'- Commit clock: {K["commit_total"]} counted commits. Busiest hours: '
+                 + ', '.join(f'{h:02d}:00 {ch[h]}' for h in top3) + f'. Median hour: {hs[len(hs) // 2]:02d}:00.')
+    if D['commits'].get('auto_left_out'):
+        L.append(f'- Automatic commits left out (pre-commit updates and --auto-title): {D["commits"]["auto_left_out"]}.')
     L.append('- File extensions (lines + and -): ' + ', '.join(f'{e["ext"]} {e["total"]}' for e in D['lines']['by_extension'][:12]))
     L += ['', '## MRs and PRs (created | kind | project | state | days open | notes | title)']
     L += [f'- {r["created"][:10]} | {r["kind"]} | {r["project"]} | {r["state"]} | {r["days_open"]} | {r["notes"]} | "{r["title"]}"'
@@ -932,6 +1186,10 @@ def digest(D):
     L += ['- Closed without merge: ' + '; '.join(f'{r["created"][:10]} {r["project"].split("/")[-1]} "{r["title"]}" {r["days_open"]} d' for r in D['mrs']['closed_without_merge'])]
     L += [f'- Open for more than 95 days (merged, closed and still open MRs and PRs together): {D["mrs"]["open_over_95_days"]}', '', '## Records']
     L += [f'- {k}: {json.dumps(v, ensure_ascii=False)}' for k, v in D['records'].items()]
+    L += ['', '## Memorable days (routine titles left out)']
+    L += [f'- {x["kind"]}: {x["date"]}' + (f' {x["time"]}' if x['time'] else '') + (f' {x["value"]} {x["unit"]}' if x['value'] is not None else '')
+          + (f', {x["project"]}' if x['project'] else '') + (' | ' + '; '.join(f'"{t}"' for t in x['titles']) if x['titles'] else '')
+          for x in D.get('memorable') or []] or ['- none']
     S = D['struggle']
     L += ['', '## Struggle', '- Fix-like push titles by month (fix/all): ' + ' '.join(f'{m}:{a}/{b}' for m, (a, b) in S['fix_titles_by_month'].items())]
     L += ['- Top branch-days: ' + '; '.join(f'{x["pushes"]} {x["date"]} {x["project"].split("/")[-1]} {short(x["ref"], 50)}' for x in S['top_branch_days'])]
@@ -942,6 +1200,10 @@ def digest(D):
         L += ['', f'## Prompts: {P["total"]} (skipped as personal {P["skipped_personal"]}), busiest day {P["busiest_day"]}']
         tab(['month', 'prompts', 'active days', 'projects', 'median len', 'struggle'],
             [[m, v['prompts'], v['active_days'], v['projects'], v['median_len'], v['struggle']] for m, v in P['by_month'].items()])
+        pr = P.get('pair') or {}
+        if pr:
+            L.append(f'- Agent pair: {pr.get("per_merged_mr")} prompts per merged MR, longest prompt streak {pr.get("streak_days")} days, '
+                     f'{pr.get("active_days")} prompt days, top prompt hour {pr.get("top_hour")}.')
         L.append('- Projects (last 3 path parts): ' + ', '.join(f'{p["project"]} {p["prompts"]}' for p in P['by_project'][:15]))
         L.append('- Topics: ' + ', '.join(f'{k} {v["total"]} (from {v["first"]})' for k, v in P['topics'].items()))
         L.append('- Struggle phrases: ' + ', '.join(f'{k} {v}' for k, v in list(P['struggle_phrases'].items())[:12]))
@@ -963,12 +1225,21 @@ def main():
     ap.add_argument('--no-github', action='store_true')
     ap.add_argument('--no-prompts', action='store_true')
     ap.add_argument('--scan-root', default=os.path.expanduser('~'))
-    ap.add_argument('--exclude-path', action='append', default=[], help='leave prompts of project paths with this text out')
+    ap.add_argument('--scan-depth', type=int, default=8, help='folder levels below --scan-root to search for git clones, default 8')
+    ap.add_argument('--exclude-path', action='append', default=[],
+                    help='leave out prompts of project paths and local git clones of paths with this text (case ignored)')
+    ap.add_argument('--exclude-project', action='append', default=[],
+                    help='leave out a project: fnmatch pattern on the GitLab or GitHub path or the path of a local clone (case ignored)')
+    ap.add_argument('--prompt-samples', action='store_true', help='write prompt text samples to digest.md and data.json')
+    ap.add_argument('--auto-title', action='append', default=[], metavar='REGEX', type=auto_pattern,
+                    help='a commit whose title matches this pattern at the start (case ignored) is automatic and does not count')
     ap.add_argument('--name', help='your full name as in your commits, "First Last"')
     ap.add_argument('--exclude-identity', action='append', default=[], help='an author whose name or e-mail has this text is never you')
     args = ap.parse_args()
     global CACHE
     CACHE = os.path.join(args.out, 'cache')
+    EXCL_PROJECTS[:] = args.exclude_project
+    AUTO_TITLES.extend(args.auto_title)
     os.makedirs(CACHE, exist_ok=True)
     assert fold('ĞğÜüŞşİıÇçÖö') == 'gguussiiccoo'
     t0 = time.time()

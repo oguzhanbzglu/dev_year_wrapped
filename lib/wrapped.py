@@ -10,6 +10,7 @@ A card without data is left out.
 """
 import argparse
 import fnmatch
+import hashlib
 import html
 import json
 import math
@@ -64,6 +65,8 @@ def check(v, spec, path, errs):
     if t == 's':
         if not isinstance(v, str):
             return errs.append(f'{path}: must be a string, got {type(v).__name__}')
+        if spec['req'] and spec['fmt'] != 'date_or_empty' and not v.strip():
+            errs.append(f'{path}: text is blank. Write a text or remove the item')
         if len(v) > spec['n']:
             errs.append(f'{path}: text has {len(v)} characters, the limit is {spec["n"]}')
         if spec['word'] and any(len(w) > spec['word'] for w in v.split()):
@@ -110,18 +113,27 @@ def validate_story(story, D):
             for j, t in enumerate(c['mrs']):
                 if t.strip() not in titles:
                     errs.append(f'chapters[{i}].mrs[{j}]: no MR or PR with the title "{t}" in data.json. Copy the title exactly')
-        if len(story.get('chapters', [])) > len(D['quarters']):
-            errs.append(f'chapters: {len(story["chapters"])} chapters, but data.json has {len(D["quarters"])} quarters')
+        nq = len(periods(D))
+        if len(story.get('chapters', [])) > nq:
+            errs.append(f'chapters: {len(story["chapters"])} chapters, but data.json has {nq} period(s) with months. '
+                        + (f'Write at most {nq} chapter(s)' if nq else 'Remove the chapters'))
     return errs
+
+
+def periods(D):
+    """The quarters that have months. A short range has empty quarters, and a chapter needs months."""
+    return [q for q in D['quarters'] if q['months']]
 
 
 # ---------- html helpers ----------
 def n(v, dec=0):
     """Count-up number. The final value is in the text, the script only animates it."""
-    return f'<span class="n" data-n="{v}" data-d="{dec}">{v:,.{dec}f}</span>'
+    v = float(v)  # a hand-edited data.json can hold a string here
+    return f'<span class="n" data-n="{v:.{dec}f}" data-d="{dec}">{v:,.{dec}f}</span>'
 
 
 def k(v):
+    v = float(v)
     if v < 1000:
         return f'{v:,.0f}'
     return f'{v / 1000:.1f}k' if v < 100000 else f'{v / 1000:.0f}k'
@@ -206,7 +218,7 @@ def heat_svg(days, start, end, lab):
     return f'<svg class="heat" viewBox="0 0 {width} {height}" style="max-width:{width * 2.6:.0f}px">' + ''.join(parts) + '</svg>'
 
 
-def polar(hrs):
+def polar(hrs, unit='events'):
     """24-hour polar bar chart: 00 at the top, clockwise, the peak hour highlighted."""
     c, r0, r1 = 230, 66, 196
     mx = max(hrs)
@@ -220,13 +232,13 @@ def polar(hrs):
     for h, v in enumerate(hrs):
         a0, a1, r = h * 15 + 1.6, h * 15 + 13.4, r0 + (r1 - r0) * v / mx
         wedges.append(f'<path class="pw{" pk" if h == peak else ""}" style="--k:{h}" d="M{p(r0, a0)}L{p(r, a0)}A{r:.1f} {r:.1f} 0 0 1 {p(r, a1)}'
-                      f'L{p(r0, a1)}A{r0} {r0} 0 0 0 {p(r0, a0)}Z"><title>{h:02d}:00: {v} events</title></path>')
+                      f'L{p(r0, a1)}A{r0} {r0} 0 0 0 {p(r0, a0)}Z"><title>{h:02d}:00: {v} {unit}</title></path>')
     assert len(wedges) == 24 and wedges[peak].startswith('<path class="pw pk"')
     for h in (0, 6, 12, 18):
         x, y = p(r1 + 20, h * 15).split()
         out.append(f'<text class="pl" x="{x}" y="{y}">{h:02d}</text>')
-    out.append(f'<text class="pc" x="{c}" y="{c - 4}">{peak}:00</text><text class="ps" x="{c}" y="{c + 24}">{hrs[peak]} events</text>')
-    return (f'<svg class="polar rv" viewBox="0 0 {2 * c} {2 * c}" role="img" aria-label="Events by hour of the day">'
+    out.append(f'<text class="pc" x="{c}" y="{c - 4}">{peak}:00</text><text class="ps" x="{c}" y="{c + 24}">{hrs[peak]} {unit}</text>')
+    return (f'<svg class="polar rv" viewBox="0 0 {2 * c} {2 * c}" role="img" aria-label="{unit.capitalize()} by hour of the day">'
             + ''.join(out[:4]) + ''.join(wedges) + ''.join(out[4:]) + '</svg>')
 
 
@@ -314,6 +326,123 @@ def lab(s):
     return 'GitHub' if s == 'github' else s
 
 
+def commit_chain(cm):
+    """From all commits with the person's name to the counted commits. A term that is 0 is left out."""
+    if not cm.get('items'):
+        return ''
+    named, total = len(cm['items']), int(cm['total'])
+    merge, squash = int(cm.get('merge_commits_left_out', 0)), int(cm.get('squash_only_groups_left_out', 0))
+    auto = int(cm.get('auto_left_out') or 0)
+    copies = named - merge - squash - auto - total
+    if copies < 0 or named == total:
+        return ''
+    terms = [f'{v:,} {t}' for v, t in ((merge, 'merge commits'), (copies, 'copies (rebase or a second host)'),
+                                       (squash, 'automatic squash commits'), (auto, 'pre-commit updates')) if v]
+    terms = ', '.join(terms[:-1]) + ' and ' + terms[-1] if len(terms) > 1 else terms[0]
+    return f'{named:,} commits with your name. Without {terms}: {total:,}.'
+
+
+assert commit_chain({'items': [0] * 1189, 'total': 792, 'merge_commits_left_out': 144, 'squash_only_groups_left_out': 82}) == (
+    '1,189 commits with your name. Without 144 merge commits, 171 copies (rebase or a second host) and 82 automatic squash commits: 792.')
+assert commit_chain({'items': [0] * 10, 'total': 8, 'merge_commits_left_out': 2}) == '10 commits with your name. Without 2 merge commits: 8.'
+assert commit_chain({'items': [0] * 12, 'total': 8, 'merge_commits_left_out': 2, 'auto_left_out': 1}) == (
+    '12 commits with your name. Without 2 merge commits, 1 copies (rebase or a second host) and 1 pre-commit updates: 8.')
+
+
+def median_hour(hrs):
+    half, c = sum(hrs) / 2, 0
+    for h, v in enumerate(hrs):
+        c += v
+        if c >= half:
+            return h
+
+
+def coder_type(h):
+    # 00:00 to 04:59 is the end of a late night, not an early morning.
+    if 5 <= h < 9:
+        return 'Early bird'
+    return 'Morning coder' if 9 <= h < 12 else 'Midday coder' if 12 <= h < 15 else 'Afternoon coder' if 15 <= h < 19 else 'Night owl'
+
+
+assert median_hour([0] * 9 + [5, 1] + [0] * 13) == 9 and median_hour([0] * 13 + [1, 1, 1] + [0] * 8) == 14
+assert [coder_type(h) for h in (2, 6, 10, 13, 16, 20)] == ['Night owl', 'Early bird', 'Morning coder', 'Midday coder', 'Afternoon coder', 'Night owl']
+
+
+def stream_of(p, streams):
+    """The name of the first work stream with a pattern that matches the project path. None when no stream matches."""
+    return next((s['name'] for s in streams if any(fnmatch.fnmatch(p['project'], pat) for pat in s['patterns'])), None)
+
+
+def day_rank(D, streams):
+    """Streams (story) or repos (no story) by the number of different dates of their projects. None for old data without dates.
+    Projects without a work stream do not take a rank. Their dates are in the group None at the end."""
+    items = D['projects']['items']
+    if not items or not all(isinstance(p.get('dates'), list) for p in items):
+        return None
+    groups = defaultdict(set)
+    for p in items:
+        key = stream_of(p, streams) if streams else p['project'].split('/')[-1]
+        groups[key].update(str(d)[:10] for d in p['dates'])
+    return sorted(((s, sorted(ds)) for s, ds in groups.items() if ds and s is not None), key=lambda x: (-len(x[1]), x[0])) + (
+        [(None, sorted(groups[None]))] if groups.get(None) else [])
+
+
+assert day_rank({'projects': {'items': [{'project': 'a/x', 'dates': ['2031-01-02']}, {'project': 'b/x', 'dates': ['2031-01-02', '2031-01-03']},
+                                        {'project': 'c/y', 'dates': ['2031-01-05']}]}}, None) == [('x', ['2031-01-02', '2031-01-03']), ('y', ['2031-01-05'])]
+assert day_rank({'projects': {'items': [{'project': 'a/x', 'dates': ['2031-01-02', '2031-01-04']}, {'project': 'b/y', 'dates': ['2031-01-03']}]}},
+                [{'name': 'Y', 'patterns': ['b/*']}]) == [('Y', ['2031-01-03']), (None, ['2031-01-02', '2031-01-04'])]
+
+
+def quiz_choices(ranked):
+    """The first rank and three of the ranks 2 to 6, in an order from a hash of the names, so that the build is repeatable."""
+    def hk(s):
+        return hashlib.md5(s.encode('utf-8')).hexdigest()
+    choices = sorted([ranked[0][0]] + sorted((s for s, _ in ranked[1:6]), key=hk)[:3], key=hk)
+    return choices, choices.index(ranked[0][0])
+
+
+def pair_tiles(pair, mrw):
+    """Small tiles on the agents card from prompts.pair. Empty for old data."""
+    if not isinstance(pair, dict):
+        return ''
+    one = {'MRs': 'MR', 'PRs': 'PR'}.get(mrw, 'MR or PR')
+    t = []
+    if pair.get('per_merged_mr') is not None:
+        t.append((f'{float(pair["per_merged_mr"]):.1f}', f'prompts for each merged {one}'))
+    if int(pair.get('streak_days') or 0):
+        t.append((n(int(pair['streak_days'])), 'days in a row with prompts'))
+    if pair.get('top_hour') is not None:
+        t.append((f'{int(pair["top_hour"]):02d}:00', 'busiest prompt hour'))
+    return (f'<div class="tiles mini" style="--tc:{len(t)}">' + ''.join(f'<div class="tile rv"><div class="mid">{v}</div><p>{x}</p></div>' for v, x in t)
+            + '</div>') if t else ''
+
+
+MEM_ORDER = ('most_commits', 'longest_day', 'latest_night', 'most_merged', 'most_prompts', 'earliest_morning')
+
+
+def memorable(D, mrw):
+    """Up to 4 entries of the 'Days to remember' card: (date, value, unit, sentence, title)."""
+    by = {x.get('kind'): x for x in D.get('memorable') or [] if isinstance(x, dict) and x.get('date')}
+    out = []
+    for kd in MEM_ORDER:
+        x = by.get(kd)
+        if not x or (kd in ('latest_night', 'earliest_morning') and not x.get('time')) or (kd not in ('latest_night', 'earliest_morning') and x.get('value') is None):
+            continue
+        d = date.fromisoformat(str(x['date'])[:10])
+        if kd in ('latest_night', 'earliest_morning'):
+            val, unit = str(x['time'])[:5], ''
+        elif kd == 'longest_day':
+            val, unit = f'{float(x["value"]):.1f} h', 'from first to last commit'
+        else:
+            val, unit = f'{int(x["value"]):,}', {'most_commits': 'commits', 'most_merged': f'{mrw} merged', 'most_prompts': 'prompts'}[kd]
+        sentence = {'most_commits': 'Your day with the most commits.', 'longest_day': 'Your longest day of commits.',
+                    'latest_night': 'Your latest commit of a night.', 'earliest_morning': 'Your earliest commit of a morning.',
+                    'most_merged': f'Your day with the most {mrw} merged.', 'most_prompts': 'Your day with the most prompts.'}[kd]
+        t = str((x.get('titles') or [''])[0] or '')
+        out.append((f'{d:%a} {d.day} {d:%b}', val, unit, sentence, t if len(t) <= 70 else t[:69].rstrip() + '…'))
+    return out[:4]
+
+
 def check_data(D):
     """Internal consistency of data.json. The page stops on a broken data set, not on a personal value."""
     days, tot = D['days'], D['totals']
@@ -336,7 +465,7 @@ def build(D, story):
     kinds = set(mt.get('by_kind', {}))
     mrw = 'MRs and PRs' if len(kinds) > 1 else 'PRs' if kinds == {'github_pr'} else 'MRs'
     sources = D['meta']['sources']
-    hours, wds = D['clock']['hours'], D['clock']['weekdays']
+    hours, wds = [int(x) for x in D['clock']['hours']], [int(x) for x in D['clock']['weekdays']]
     P = D.get('prompts')
     lines = D['lines']
     cards = []
@@ -346,19 +475,24 @@ def build(D, story):
             for s, ok in sources.items() if ok]
     add(('t-ink', f'<h1 class="cover kt">{words(t1)}<br><em>{words(t2, len(t1.split()))}</em></h1>'
          f'<p class="sub rv">{start:%d %b %Y} – {end:%d %b %Y}</p>'
-         f'<p class="sub rv">{NO_ACTIVITY if no_activity(D) else f"{len(used)} sources. {ndays} days. Every push, commit and review."}</p><p class="hint rv">Tap, swipe or scroll ↓</p>', '',
+         f'<p class="sub rv">{NO_ACTIVITY if no_activity(D) else f"{len(used)} sources. {ndays} days."}</p>'
+         + ('' if no_activity(D) or int(tot['active_days']) >= 14 else
+            f'<p class="sub rv">Short range: {int(tot["active_days"])} active days. Some cards are left out.</p>')
+         + '<p class="hint rv">Tap, swipe or scroll ↓</p>', '',
          BLOBS + ticker(f'{year} {t2.upper()}')))
 
     if tot['contributions']:
         bs = tot['by_source']
         add(('t-lime', f'<div class="two"><div class="rv"><div class="big">{n(tot["active_days"])}</div><p class="lbl">active days</p></div>'
              f'<div class="rv"><div class="big">{n(tot["contributions"])}</div><p class="lbl">contributions</p></div></div>'
-             '<p class="line rv">' + ' · '.join(f'{E(lab(s))} <b>{v:,}</b>' for s, v in bs.items() if v) + '</p>'
-             f'<p class="small rv">You showed up on {100 * tot["active_days"] / ndays:.0f}% of the {ndays} days.</p>', 'The big number', RINGS))
+             '<p class="line rv">' + ' · '.join(f'{E(lab(s))} <b>{int(v):,}</b>' for s, v in bs.items() if v) + '</p>'
+             f'<p class="small rv">You showed up on {100 * tot["active_days"] / ndays:.0f}% of the {ndays} days.</p>'
+             '<p class="note rv">An active day has one or more counted events on any host. A day with only local commits is not active.</p>',
+             'The big number', RINGS))
 
         days = {date.fromisoformat(d): v for d, v in D['days'].items()}
         b = tot['busiest_day']
-        split = ', '.join(f'{E(lab(s))} {c}' for s, c in b['by_source'].items() if c)
+        split = ', '.join(f'{E(lab(s))} {int(c)}' for s, c in b['by_source'].items() if c)
         top_repo = f'<p class="note rv">Top repo that day: {E(b["top_repo"])}.</p>' if b.get('top_repo') else ''
         add(('t-ink', kt('The year at a glance')
              + f'<div class="heatwrap">{heat_svg(days, start, end, lab)}</div>'
@@ -374,8 +508,10 @@ def build(D, story):
     if tiles or lines['added']:
         wide = (f'<div class="tile wide rv"><div class="mid"><span class="plus">+{n(lines["added"])}</span> / <span>−{n(lines["deleted"])}</span></div>'
                 '<p>lines of code, without meshes, data and generated files</p></div>') if lines['added'] else ''
-        note = (f'<p class="note rv late">{n(cm["in_mr_lists"])} of the {n(cm["total"])} commits were in {mrw}.</p>'
-                if cm.get('in_mr_lists') else '')
+        note = ' '.join(x for x in (commit_chain(cm), f'{n(cm["in_mr_lists"])} of the {n(cm["total"])} commits were in {mrw}.'
+                                    if cm.get('in_mr_lists') else '',
+                                    f'{int(mr["review_requests"]):,} review requests.' if int(mr.get('review_requests') or 0) > 0 else '') if x)
+        note = f'<p class="note rv late">{note}</p>' if note else ''
         # 4 tiles go 2 x 2, so that no row holds one tile alone. On a phone (2 columns) an odd last tile takes the full row.
         tc = 2 if len(tiles) == 4 else max(1, min(3, len(tiles)))
         add(('t-purple', kt('By the numbers') + f'<div class="tiles" style="--tc:{tc}">'
@@ -391,39 +527,91 @@ def build(D, story):
     if st.get('streams') and D['projects']['items']:
         sd = Counter()
         for p in D['projects']['items']:
-            name = next((s['name'] for s in st['streams'] if any(fnmatch.fnmatch(p['project'], pat) for pat in s['patterns'])), 'Other')
-            sd[name] += p['est_days']
-        streams = [(s, v) for s, v in sd.most_common() if v > 0]
-    stot = sum(v for _, v in streams)
-    if stot:
+            sd[stream_of(p, st['streams'])] += p.get('est_days', 0)
+        streams = [(s, v) for s, v in sd.most_common() if v > 0 and s is not None]
+    stot = sum(v for _, v in streams) + (sd[None] if streams else 0)
+    # new data: rank by the active days of the projects. Old data without dates keeps the estimate below.
+    # Projects without a work stream ("Other") take no rank. They show at the end of the "Also" line.
+    ranked = day_rank(D, st.get('streams'))
+    other = []
+    if ranked and ranked[-1][0] is None:
+        other = ranked.pop()[1]
+        if len(other) > (len(ranked[4][1]) if len(ranked) >= 5 else 0):
+            big = sorted((p for p in D['projects']['items'] if stream_of(p, st['streams']) is None), key=lambda p: (-len(p['dates']), p['project']))
+            print(f'Warning: {len(other)} active days are in projects without a work stream. Add patterns for them. '
+                  'Largest: ' + ', '.join(f'{p["project"]} {len(p["dates"])}' for p in big[:5]))
+    snote = f'<p class="note rv late">{E(st["streams_note"])}</p>' if st.get('streams_note') else ''
+    if snote and ranked and re.search(r'(?i)estimat', st['streams_note']):
+        # The ranking uses active days. A note about the old event estimate would be wrong on this card.
+        print('Note: streams_note is not shown. It names an estimate, and the ranking uses active days.')
+        snote = ''
+    if ranked and len(ranked) >= 4 and len(ranked[0][1]) > len(ranked[1][1]):
+        choices, ans = quiz_choices(ranked)
+        add(('t-blue', kt('Which project had your most active days?')
+             + f'<div class="quiz" data-a="{ans}">'
+             + ''.join(f'<button class="qc rv" type="button"><i>{j}</i><span>{E(s)}</span></button>' for j, s in enumerate(choices, 1))
+             + '</div><p class="qr" aria-live="polite"></p>', 'Quiz time', GRID))
+    if ranked:
+        top5, more = ranked[:5], ranked[5:]
+        also = [f'{E(s)} {len(ds)}' for s, ds in more[:6]] + ([f'{len(more) - 6} more'] if len(more) > 6 else []) + ([f'Other {len(other)}'] if other else [])
+        also = f'<p class="also rv late">Also: {" · ".join(also)}</p>' if also else ''
+        add(('t-pink', kt('Your top projects')
+             + ''.join(f'<div class="rank rv r{i}" style="--i:{rank_order(i)}"><span class="ri">{i}</span><span class="rn">{E(s)}'
+                       f'<span class="track"><span class="fill" style="width:{100 * len(ds) / len(top5[0][1]):.1f}%"></span></span></span>'
+                       f'<span class="rs">{len(ds)}<small>active days</small></span></div>'
+                       for i, (s, ds) in enumerate(top5, 1)) + also + snote + f'<p class="note rv late">{DAYS_NOTE}</p>',
+             'Projects by active days', STRIPES))
+        months, m_ = [], date(start.year, start.month, 1)
+        while m_ <= end:
+            months.append(f'{m_:%Y-%m}')
+            m_ = (m_ + timedelta(days=32)).replace(day=1)
+        cnt = [[sum(1 for d in ds if d.startswith(mo)) for mo in months] for _, ds in top5]
+        mx = max(max(r) for r in cnt) or 1
+        per_month = Counter(mo for _, ds in ranked for mo in {d[:7] for d in ds})
+        last_first, last_name = max((ds[0], s) for s, ds in top5)
+        if len(months) >= 4 and last_first[:7] > months[len(months) // 2]:
+            lsent = f'<b>{E(last_name)}</b> started in {date.fromisoformat(last_first):%B}.'
+        else:
+            bm, bc = max(per_month.items(), key=lambda x: (x[1], x[0]))
+            lsent = f'{month_name(bm, "%B %Y")} had the most projects at once: <b>{bc}</b> with active days.'
+        add(('t-ink', kt('Your year, project by project') + f'<div class="lanes" style="--m:{len(months)}"><span></span>'
+             + ''.join(f'<span class="lm" data-s="{month_name(mo)[0]}">{month_name(mo)}</span>' for mo in months)
+             + ''.join(f'<span class="ln rv" title="{E(s)}">{E(s)}</span>'
+                       + ''.join(f'<i class="l{0 if not v else min(4, 1 + int(4 * v / (mx + 1e-9)))}" style="--c:{j}" '
+                                 f'title="{E(s)}, {month_name(mo, "%b %Y")}: {v} active days"></i>' for j, (mo, v) in enumerate(zip(months, row)))
+                       for (s, _), row in zip(top5, cnt)) + '</div>'
+             '<div class="legend rv">Fewer days ' + ''.join(f'<i class="l{i}"></i>' for i in range(5)) + ' More days</div>'
+             f'<p class="line rv">{lsent}</p>', 'Year lanes', DOTS))
+    elif stot:
         top5 = streams[:5]
-        also = ('<p class="also rv late">Also: ' + ' · '.join(f'{E(s)} {pct(v, stot)}' for s, v in streams[5:]) + '</p>') if streams[5:] else ''
-        snote = f'<p class="note rv late">{E(st["streams_note"])}</p>' if st.get('streams_note') else ''
+        also = [f'{E(s)} {pct(v, stot)}' for s, v in streams[5:]] + ([f'Other {pct(sd[None], stot)}'] if sd[None] > 0 else [])
+        also = f'<p class="also rv late">Also: {" · ".join(also)}</p>' if also else ''
         add(('t-pink', kt('Your top projects')
              + ''.join(f'<div class="rank rv r{i}" style="--i:{rank_order(i)}"><span class="ri">{i}</span><span class="rn">{E(s)}'
                        f'<span class="track"><span class="fill" style="width:{100 * v / top5[0][1]:.1f}%"></span></span></span>'
                        f'<span class="rs">{pct(v, stot)}<small>{v:.0f} est. days</small></span></div>'
-                       for i, (s, v) in enumerate(top5, 1)) + also + snote, 'Like top artists, but work streams', STRIPES))
+                       for i, (s, v) in enumerate(top5, 1)) + also + snote + f'<p class="note rv late">{SHARE_NOTE}</p>',
+             'Like top artists, but work streams', STRIPES))
 
     # top repos by events, else by commits when no GitLab host was used
-    repos = [(r['repo'], r['events'], ' + '.join(E(lab(h)) for h in r['hosts'])) for r in D['projects']['repos'][:5]]
+    repos = [(r['repo'], int(r['events']), ' + '.join(E(lab(h)) for h in r['hosts'])) for r in D['projects']['repos'][:5]]
     unit, rnote = 'events', ('<p class="note rv late">The same repo on several hosts counts as one.</p>'
                              if any(len(r['hosts']) > 1 for r in D['projects']['repos']) else '')
     if not repos and cm.get('by_project'):
         byname = Counter()
         for p, c in cm['by_project'].items():
-            byname[p.split('/')[-1]] += c
+            byname[p.split('/')[-1]] += int(c)
         repos, unit, rnote = [(r, c, '') for r, c in byname.most_common(5)], 'commits', '<p class="note rv late">Ranked by commits. No GitLab events were found.</p>'
     if repos:
         add(('t-orange', kt('Your top repos')
-             + ''.join(f'<div class="rank rv r{i}" style="--i:{rank_order(i)}"><span class="ri">{i}</span><span class="rn">{E(name)}'
+             + ''.join(f'<div class="rank rv r{i}" style="--i:{rank_order(i)}"><span class="ri">{i}</span><span class="rn one" title="{E(name)}">{E(name)}'
                        f'<small>{h}</small></span><span class="rs">{c:,}<small>{unit}</small></span></div>'
                        for i, (name, c, h) in enumerate(repos, 1)) + rnote, 'Most played', RINGS))
 
     exts = [x for x in lines['by_extension'] if x['ext'] not in lines.get('asset_extensions', []) and x['total']][:8]
     if exts:
         qs = D['quarters']
-        ql = f'{qs[0]["label"]}', f'{qs[-1]["label"]}'
+        ql = E(qs[0]['label']), E(qs[-1]['label'])
         mover = max(exts, key=lambda x: abs(x['q4'] - x['q1']))
         sentence = ''
         # A range under 4 months has empty quarters, so the Q1 to Q4 compare means nothing there.
@@ -434,7 +622,7 @@ def build(D, story):
              + sentence + '<p class="note rv">Lines changed (+ and −) by file type, local git.</p>', 'File types', ghost(exts[0]['ext'])))
 
     pfirst = min((m for m, v in P['by_month'].items() if v.get('prompts')), default=None) if P else None
-    for i, (c, q) in enumerate(zip(st.get('chapters', []), D['quarters']), 1):
+    for i, (c, q) in enumerate(zip(st.get('chapters', []), periods(D)), 1):
         stats = [(q['commits'], 'commits'), (q['lines_added'], 'lines added'), (q['mrs_opened'], f'{mrw} opened'),
                  (q['mrs_reviewed'], f'{mrw} reviewed')]
         if P and pfirst and q['months'] and q['months'][-1] < pfirst:  # the quarter ends before the prompt history starts
@@ -458,15 +646,37 @@ def build(D, story):
              + ''.join(f'<li class="rv"><b>{E(f["when"])}</b><span>{E(f["text"])}' + (f'<small>{E(f["evidence"])}</small>' if f.get('evidence') else '') + '</span></li>'
                        for f in st['first_times']) + '</ol>', 'What you learned', STRIPES))
 
-    if sum(hours):
-        peak = max(range(24), key=lambda h: hours[h])
-        wpeak = max(range(7), key=lambda i: wds[i])
-        add(('t-ink t-clock', f'<div class="clock"><div class="polwrap">{polar(hours)}</div><div>'
-             + kt(f'{peak}:00 was your hour')
-             + f'<p class="line rv"><b>{hours[peak]}</b> GitLab events started between {peak}:00 and {peak + 1}:00. '
-             f'{DAYS7[wpeak]} was your strongest day.</p>'
-             + hbars(list(zip(DAYS7, wds)))
-             + f'<p class="line rv"><b>{D["clock"]["weekend_active_days"]}</b> weekend days with activity, all sources.</p></div></div>', 'Your clock', RINGS))
+    # new data: the clock uses the commit times when 20 commits or more have an hour, else the GitLab events
+    ch = [int(x) for x in D['clock'].get('commit_hours') or []]
+    cclock = len(ch) == 24 and sum(ch) >= 20
+    if cclock:
+        hours_ = ch
+        cg = D['clock'].get('commit_grid')
+        wds_ = [sum(int(x) for x in r) for r in cg] if cg and len(cg) == 7 else wds
+    else:
+        hours_, wds_ = hours, wds
+    if sum(hours_):
+        peak = max(range(24), key=lambda h: hours_[h])
+        wpeak = max(range(7), key=lambda i: wds_[i])
+        top3 = sorted(range(24), key=lambda h: -hours_[h])[:3]
+        # Top three hours within 20 percent of each other: one hour would be a false winner, so name the range.
+        head = (f'{min(top3)}:00 to {max(top3) + 1}:00 is your time' if hours_[top3[2]] >= 0.8 * hours_[top3[0]]
+                else f'{peak}:00 was your hour')
+        if cclock:
+            med = median_hour(ch)
+            info = ('<p class="line rv">Busiest hours: ' + ' · '.join(f'<b>{h:02d}:00</b> {ch[h]}' for h in top3)
+                    + f'. {DAYS7[wpeak]} was your strongest day.</p>'
+                    f'<p class="line rv">Your median commit hour is {med:02d}:00. That makes you a <b>{coder_type(med)}</b>.</p>')
+            cnote = 'Commit times in your local time zone. It is not your working time.'
+        else:
+            info = (f'<p class="line rv"><b>{hours[peak]}</b> GitLab events started between {peak}:00 and {peak + 1}:00. '
+                    f'{DAYS7[wpeak]} was your strongest day.</p>')
+            cnote = 'Times of pushes, comments and MRs on GitLab. Not the time when you wrote the code.'
+        add(('t-ink t-clock' + (' t-cmt' if cclock else ''), f'<div class="clock"><div class="polwrap">{polar(hours_, "commits" if cclock else "events")}</div><div>'
+             + kt(head) + info
+             + hbars(list(zip(DAYS7, wds_)))
+             + f'<p class="line rv"><b>{int(D["clock"]["weekend_active_days"])}</b> weekend days with activity, all sources.</p>'
+             f'<p class="note rv">{cnote}</p></div></div>', 'When you wrote commits' if cclock else 'Your clock', RINGS))
 
     R = D['records']
     recs = []
@@ -475,30 +685,38 @@ def build(D, story):
     word = {'gitlab_mr': 'MR', 'github_pr': 'PR'}
     if R.get('most_notes_mr') and R['most_notes_mr']['notes']:
         x = R['most_notes_mr']
-        recs.append((f'{x["notes"]} notes', f'most discussed {word[x["kind"]]}: “{x["title"]}”'))
+        recs.append((f'{int(x["notes"])} notes', f'most discussed {word[x["kind"]]}: “{x["title"]}”'))
     if R.get('longest_wait_merge'):
         x = R['longest_wait_merge']
-        recs.append((f'{x["days_open"]} days', f'longest wait before merge: “{x["title"]}”'))
+        recs.append((f'{float(x["days_open"]):g} days', f'longest wait before merge: “{x["title"]}”'))
     if mt.get('median_days_to_merge') is not None:
-        recs.append((f'{mt["median_days_to_merge"]} d', 'median time to merge, all hosts'))
+        recs.append((f'{float(mt["median_days_to_merge"]):g} d', 'median time to merge, all hosts'))
     if R.get('most_pushes_branch_day'):
         x = R['most_pushes_branch_day'][0]
-        recs.append((f'{x["pushes"]} pushes', f'one branch, one day: {x["ref"]}, {date.fromisoformat(x["date"]):%d %b}'))
+        recs.append((f'{int(x["pushes"])} pushes', f'one branch, one day: {x["ref"]}, {date.fromisoformat(x["date"]):%d %b}'))
     if R.get('top_month_lines'):
         m_, v_ = R['top_month_lines']
         recs.append((k(v_), f'lines added in {month_name(m_, "%B %Y")}. Median month: {k(R["median_month_lines"])}'))
     if R.get('longest_mr_title'):
         x = R['longest_mr_title']
-        recs.append((f'{x["chars"]} chars', f'longest title: “{x["title"]}”'))
+        recs.append((f'{int(x["chars"])} chars', f'longest title: “{x["title"]}”'))
     if R.get('first_words'):
         fw = R['first_words']
-        recs.append((f'“{fw[0][0]}”', f'favourite first word: {fw[0][1]} of {mt["opened"]} titles. Then ' + ', '.join(f'{w} {c}' for w, c in fw[1:4]) + '.'))
+        recs.append((f'“{fw[0][0]}”', f'favourite first word: {int(fw[0][1])} of {int(mt["opened"])} titles. Then '
+                     + ', '.join(f'{w} {int(c)}' for w, c in fw[1:4]) + '.'))
     if recs:
         add(('t-lime', kt('Records') + '<div class="recs">'
              + ''.join(f'<div class="rec rv"><b>{E(a)}</b><span>{E(t_)}</span></div>' for a, t_ in recs[:8]) + '</div>', 'Personal bests', STAR))
 
+    mem = memorable(D, mrw)
+    if len(mem) >= 2:
+        add(('t-orange', kt('Days to remember') + '<div class="mem">'
+             + ''.join(f'<div class="md rv"><p class="mdd">{E(d_)}</p><b>{E(v_)}' + (f' <small>{E(u_)}</small>' if u_ else '') + '</b>'
+                       f'<p>{E(s_)}</p>' + (f'<q>{E(t_)}</q>' if t_ else '') + '</div>' for d_, v_, u_, s_, t_ in mem)
+             + '</div>', 'The highlights', GRID))
+
     if P and P['total']:
-        pm = [(m, v['prompts']) for m, v in sorted(P['by_month'].items())]
+        pm = [(m, int(v['prompts'])) for m, v in sorted(P['by_month'].items())]
         first = next(m for m, v in pm if v)
         pmon = [(month_name(m), v) for m, v in pm if m >= first]
         topics = sorted(P['topics'].items(), key=lambda x: -x[1]['total'])[:8]
@@ -506,14 +724,14 @@ def build(D, story):
         phr = [w for w, _ in sorted(P.get('struggle_phrases', {}).items(), key=lambda x: -x[1])[:2]]
         bd = P.get('busiest_day') or {}
         cmd = P['slash_commands'][0] if P.get('slash_commands') else None
-        txt = (f'Most used command: <code>{E(cmd["command"])}</code> ({cmd["total"]}). ' if cmd else '')
+        txt = (f'Most used command: <code>{E(cmd["command"])}</code> ({int(cmd["total"])}). ' if cmd else '')
         if strug and phr:
             txt += f'About 1 in {round(P["total"] / strug)} prompts used a problem word such as “{E(phr[0])}”' + (f' or “{E(phr[1])}”' if len(phr) > 1 else '') + '.'
         add(('t-purple', kt('You and your agents')
              + f'<div class="two"><div class="rv"><div class="mid">{n(P["total"])}</div><p class="lbl">work prompts since {month_name(first, "%B %Y")}</p></div>'
              + (f'<div class="rv"><div class="mid">{n(bd["prompts"])}</div><p class="lbl">on {date.fromisoformat(bd["date"]):%d %b}, your busiest prompt day</p></div>' if bd else '')
-             + '</div>' + vbars(pmon)
-             + (chips([f'{E(t)} <b>{v["total"]}</b>' for t, v in topics]) if topics else '')
+             + '</div>' + pair_tiles(P.get('pair'), mrw) + vbars(pmon)
+             + (chips([f'{E(t)} <b>{int(v["total"])}</b>' for t, v in topics]) if topics else '')
              + (f'<p class="line rv">{txt}</p>' if txt else ''), 'Prompts by month', BLOBS))
 
     if st.get('struggles'):
@@ -528,7 +746,7 @@ def build(D, story):
 
     if st.get('milestones'):
         add(('t-blue', kt('Milestones') + '<ol class="tl ms">'
-             + ''.join(f'<li class="rv"><b>{m["date"][5:] if m["date"] else "–"}</b><span>{E(m["text"])}{"" if m["date"] else "<small>date not recorded</small>"}</span></li>'
+             + ''.join(f'<li class="rv"><b>{E(m["date"][5:]) if m["date"] else "–"}</b><span>{E(m["text"])}{"" if m["date"] else "<small>date not recorded</small>"}</span></li>'
                        for m in st['milestones']) + '</ol>', 'The road', DOTS))
 
     dt = st.get('developer_type')
@@ -545,22 +763,24 @@ def build(D, story):
         add(('t-lime', kt(f'For {end.year + 1}') + f'<ol class="fast">{items(st["next_year"])}</ol>', 'Next year', ghost(str(end.year + 1))))
 
     # summary poster: work streams when the story has them, else top repos
-    top = [(s, pct(v, stot)) for s, v in streams[:5]] if stot else [(r, f'{c:,}') for r, c, _ in repos]
+    top = ([(s, f'{len(ds)} d') for s, ds in ranked[:5]] if ranked else
+           [(s, pct(v, stot)) for s, v in streams[:5]] if stot else [(r, f'{c:,}') for r, c, _ in repos])
     nums = [(tot['active_days'], 'active days'), (tot['contributions'], 'contributions'), (mt['opened'], f'{mrw} opened'),
             (mt['merged'], f'{mrw} merged'), (cm['total'], 'commits'), (cm['repos'], 'repos')]
     nums = [(v, t) for v, t in nums if v][:4]
-    foot = (len(st['platforms']), 'platforms') if st.get('platforms') else (cm['repos'], 'repos') if cm['repos'] else None
+    foot = (len(st['platforms']), 'platforms') if st.get('platforms') else (int(cm['repos']), 'repos') if cm['repos'] else None
     poster = ('<div class="poster rv"><i class="pb1"></i><i class="pb2"></i>'
               f'<p class="pt">{E(t1)}<br><em>{E(t2)}</em></p>'
               '<div class="pn">' + ''.join(f'<div><b>{n(v)}</b><span>{t}</span></div>' for v, t in nums) + '</div>'
-              + (f'<p class="ph">{"Top work streams" if stot else "Top repos"}</p><ol class="p5">'
+              + (f'<p class="ph">{"Top projects by active days" if ranked else "Top work streams" if stot else "Top repos"}</p><ol class="p5">'
                  + ''.join(f'<li><i>{j}</i><span>{E(s)}</span><b>{v}</b></li>' for j, (s, v) in enumerate(top, 1)) + '</ol>' if top else '')
+              + (f'<p class="pnote">{DAYS_NOTE}</p>' if ranked else f'<p class="pnote">{SHARE_NOTE}</p>' if stot or (top and unit == 'events') else '')
               + '<div class="pf">' + (f'<div><b>{foot[0]}</b><span>{foot[1]}</span></div>' if foot else '<div></div>')
               + (f'<div><span>Developer type</span><b>{E(dt["name"])}</b></div>' if dt else '') + '</div></div>')
     if nums:
         add(('t-ink t-poster', poster, '', BLOBS + RAYS, ' data-confetti="900"'))
 
-    add(('t-cream', kt('How this was counted', 'small-h') + '<ul class="foot rv">' + ''.join(f'<li>{x}</li>' for x in footnotes(D, used, bool(sum(hours)))) + '</ul>',
+    add(('t-cream', kt('How this was counted', 'small-h') + '<ul class="foot rv">' + ''.join(f'<li>{x}</li>' for x in footnotes(D, used, bool(sum(hours_)) and ('commits' if cclock else 'events'), bool(ranked))) + '</ul>',
          'Footnotes', DOTS))
 
     sections = ''.join(card(i, *c) for i, c in enumerate(cards, 1))
@@ -569,14 +789,26 @@ def build(D, story):
     page = (PAGE.replace('{{TITLE}}', E(f'{t1} {t2}')).replace('{{CARDS}}', sections)
             .replace('{{N}}', str(len(cards))).replace('{{SEGS}}', segs))
     assert not re.search(r'(?i)https?://', page), 'the page holds a link scheme'
+    # Data text is escaped: markup from data.json must not reach the page.
+    assert page.count('<script') == PAGE.count('<script'), 'the page holds a script tag from the data'
     return page, len(cards)
 
 
-def footnotes(D, used, clock):
+SHARE_NOTE = 'Share of your counted events, by repository. It is not working time. Work on a shared library for one product counts for the library.'
+DAYS_NOTE = 'A day counts when you had a counted event or a commit in the project. One day can count for several projects. It is not working time.'
+
+
+def footnotes(D, used, clock, ranked=False):
     m, cm, lines = D['meta'], D['commits'], D['lines']
     out = [E('Sources: ' + ', '.join(used) + '.')]
-    missing = [f'{s["host"]} ({s["reason"]})' for s in m.get('hosts_skipped', [])]
-    missing += [name for s, name in (('local_git', 'local git'), ('prompts', 'prompt history')) if not m['sources'].get(s)]
+    skipped = m.get('hosts_skipped', [])
+    nologin = [f'{s["host"]} ({s["reason"]})' for s in skipped if str(s['reason']).startswith('401')]
+    other = [f'{s["host"]} ({s["reason"]})' for s in skipped if not str(s['reason']).startswith('401')]
+    if nologin:
+        out.append(E('Host without login, skipped: ' + ', '.join(nologin) + '. Your other hosts were used.'))
+    if other:
+        out.append(E('Host skipped: ' + ', '.join(other) + '.'))
+    missing = [name for s, name in (('local_git', 'local git'), ('prompts', 'prompt history')) if not m['sources'].get(s)]
     if missing:
         out.append(E('Not used: ' + ', '.join(missing) + '.'))
     out.append('Contributions are your own GitLab events (without branch deletes) and your GitHub contributions. '
@@ -588,12 +820,18 @@ def footnotes(D, used, clock):
         out.append(E('Pushes left out: ' + '. '.join(drop) + '.'))
     left = [f'{v} {t}' for v, t in ((cm.get('merge_commits_left_out', 0), 'merge commits'), (cm.get('squash_only_groups_left_out', 0), 'automatic squash commits')) if v]
     out.append(E('Each commit counts once, also when it is on several hosts or branches.' + (f' {" and ".join(left)} do not count.' if left else '')))
-    if D['projects']['items']:
+    if int(cm.get('auto_left_out') or 0) > 0:
+        out.append(f'{int(cm["auto_left_out"]):,} automatic commits (pre-commit updates) do not count.')
+    if ranked:
+        out.append('Top projects: ' + DAYS_NOTE)
+    elif D['projects']['items']:
         out.append('Project time share is an estimate from the share of events on each active day, not from hours.')
     if lines['added']:
         out.append(E('Lines of code come from the local clones only. They leave out ' + ' '.join(lines.get('asset_extensions', []))
                        + (' and ' + ' '.join(lines['asset_paths']) if lines.get('asset_paths') else '') + '.'))
-    if clock:
+    if clock == 'commits':
+        out.append(E(f'The clock uses the author times of {sum(int(x) for x in D["clock"]["commit_hours"]):,} counted commits, in your local time zone.'))
+    elif clock:
         out.append(E(f'The clock uses {sum(D["clock"]["hours"]):,} GitLab events in the time zone {m["tz"]}. GitHub has no hours.'))
     if m.get('fails'):
         out.append('1 API request failed. Its data is missing.' if len(m['fails']) == 1 else f'{len(m["fails"])} API requests failed. Their data is missing.')
@@ -681,6 +919,7 @@ h3{font-size:clamp(1.35rem,2.2vw,1.7rem);letter-spacing:-.01em}
 .ri{font-size:clamp(2rem,4.4vw,3.2rem);font-weight:900;letter-spacing:-.04em}
 .rn{font-size:clamp(1.1rem,2.6vw,1.75rem);font-weight:800;min-width:0;overflow-wrap:anywhere}
 .rn small,.rs small{display:block;font-size:.82rem;font-weight:600;opacity:.85}
+.rn.one,.rn.one small{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .rs{font-size:clamp(1.4rem,3.2vw,2.2rem);font-weight:900;text-align:right}
 .r1 .ri{font-size:clamp(2.6rem,6vw,4.4rem)}.r1 .rn{font-size:clamp(1.3rem,3.2vw,2.3rem)}.r1 .rs{font-size:clamp(1.7rem,4vw,2.8rem)}
 .also{font-weight:700;margin:.9rem 0 0;line-height:1.45}
@@ -700,7 +939,7 @@ h3{font-size:clamp(1.35rem,2.2vw,1.7rem);letter-spacing:-.01em}
 .notes{margin:0 0 1rem;padding-left:1.2rem;font-size:clamp(1.05rem,2vw,1.35rem);font-weight:600;line-height:1.4}
 .notes li{margin:.15rem 0}
 .chips{display:flex;flex-wrap:wrap;gap:.5rem;margin-top:.6rem}
-.chips span{border:2px solid currentColor;border-radius:999px;padding:.35rem .9rem;font-weight:700;font-size:.95rem;white-space:nowrap}
+.chips span{border:2px solid currentColor;border-radius:999px;padding:.35rem .9rem;font-weight:700;font-size:.95rem;white-space:nowrap;max-width:100%;overflow:hidden;text-overflow:ellipsis}
 .big-chips span{font-size:1.1rem;white-space:normal}
 .dup{display:none}
 .robots{display:grid;grid-template-columns:repeat(4,1fr);gap:1rem}
@@ -733,13 +972,45 @@ code{font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:800}
 .heatwrap{margin-top:.6rem}
 .heat{width:100%;height:auto;display:block;overflow:visible}
 .heat text{fill:#f6f1e7;font-size:10px;font-weight:700}
-.heat .l0,.legend .l0{fill:rgba(246,241,231,.1);background:rgba(246,241,231,.1)}
-.heat .l1,.legend .l1{fill:#4d6611;background:#4d6611}
-.heat .l2,.legend .l2{fill:#7ea51a;background:#7ea51a}
-.heat .l3,.legend .l3{fill:#aad425;background:#aad425}
-.heat .l4,.legend .l4{fill:#dcff4d;background:#dcff4d}
+.heat .l0,.legend .l0,.lanes .l0{fill:rgba(246,241,231,.1);background:rgba(246,241,231,.1)}
+.heat .l1,.legend .l1,.lanes .l1{fill:#4d6611;background:#4d6611}
+.heat .l2,.legend .l2,.lanes .l2{fill:#7ea51a;background:#7ea51a}
+.heat .l3,.legend .l3,.lanes .l3{fill:#aad425;background:#aad425}
+.heat .l4,.legend .l4,.lanes .l4{fill:#dcff4d;background:#dcff4d}
 .legend{display:flex;gap:4px;align-items:center;justify-content:flex-end;font-size:.8rem;font-weight:700;margin:.4rem 0 1rem}
 .legend i{width:12px;height:12px;border-radius:2px;display:inline-block}
+/* quiz */
+.quiz{display:grid;grid-template-columns:1fr 1fr;gap:.9rem;margin-top:1.2rem}
+.qc{display:flex;align-items:center;gap:.9rem;min-height:4.6rem;padding:.8rem 1.1rem;border:3px solid currentColor;border-radius:22px;background:rgba(255,255,255,.1);color:inherit;font-family:inherit;font-size:clamp(1.1rem,2.4vw,1.6rem);font-weight:800;line-height:1.2;text-align:left;cursor:pointer;overflow-wrap:anywhere;transition:background .25s,transform .25s}
+.qc:hover{background:rgba(255,255,255,.22)}
+.qc:focus-visible{outline:3px solid #c6f432;outline-offset:3px}
+.qc i{flex:none;display:grid;place-items:center;width:2.2em;height:2.2em;border-radius:50%;border:3px solid currentColor;font-style:normal;font-size:.8em}
+.qc.ok{background:#c6f432;border-color:#c6f432;color:#14101f;animation:pop .5s cubic-bezier(.3,1.7,.5,1)}
+.qc.no{background:#cf1d37;border-color:#cf1d37;color:#fff;animation:shake .45s}
+.quiz.done .qc:not(.ok):not(.no){opacity:.4}
+.qr{min-height:1.3em;font-size:clamp(1.5rem,3.4vw,2.6rem);font-weight:900;letter-spacing:-.02em;margin:1.1rem 0 0}
+/* year lanes */
+.lanes{display:grid;grid-template-columns:fit-content(18rem) repeat(var(--m),minmax(0,1fr));gap:5px;align-items:center;margin-top:1rem}
+.lm{font-size:.8rem;font-weight:800;text-align:center;opacity:.8}
+.ln{font-weight:800;font-size:clamp(.95rem,1.6vw,1.2rem);line-height:1.15;padding-right:.6rem;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.lanes>i{display:block;height:clamp(1.8rem,7vh,3.4rem);border-radius:6px}
+/* days to remember */
+.mem{display:grid;grid-template-columns:1fr 1fr;gap:.9rem;margin-top:.6rem}
+.md{background:rgba(20,16,31,.1);border-radius:22px;padding:1rem 1.2rem}
+.md p{margin:.3rem 0 0;font-weight:700;font-size:1rem;line-height:1.3}
+.md .mdd{margin:0;font-size:.85rem;letter-spacing:.16em;text-transform:uppercase;font-weight:800}
+.md b{display:block;font-size:clamp(2.2rem,4.6vw,3.6rem);font-weight:900;letter-spacing:-.04em;line-height:1.02;margin-top:.2rem}
+.md b small{font-size:.38em;letter-spacing:0}
+.md q{display:block;margin-top:.45rem;font-size:.92rem;line-height:1.3;font-weight:700;opacity:.85}
+/* agents: small tiles */
+.tiles.mini{grid-template-columns:repeat(var(--tc),1fr);gap:.7rem;margin-top:1rem}
+.mini .tile{padding:.6rem .9rem;border-radius:16px}
+.mini .mid{font-size:clamp(1.6rem,3.4vw,2.6rem)}
+.mini .tile p{font-size:.9rem;margin-top:.2rem}
+/* share poster mode: ?poster=1 */
+.pmode #segs,.pmode #ctl{display:none}
+.pmode section{padding:0;min-height:100vh}
+.pmode .poster{height:min(100vh,calc(100vw*16/9));border-radius:0;box-shadow:none;padding:8cqw 7cqw 7cqw}
 /* clock */
 .clock{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.15fr);gap:clamp(1.5rem,4vw,4rem);align-items:center}
 .polar{width:100%;max-height:78vh;display:block;overflow:visible}
@@ -770,6 +1041,7 @@ code{font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:800}
 .p5{list-style:none;margin:0;padding:0}
 .p5 li{display:grid;grid-template-columns:7cqw 1fr auto;align-items:baseline;gap:2cqw;font-size:5.3cqw;font-weight:800;padding:2.3cqw 0;border-bottom:1px solid rgba(246,241,231,.18)}
 .p5 i{font-style:normal;color:#ff4f9a;font-weight:900}
+.pnote{font-size:3.1cqw;font-weight:600;line-height:1.3;margin:2.4cqw 0 0;opacity:.8}
 .pf{margin-top:auto;display:grid;grid-template-columns:auto 1fr;gap:6cqw;align-items:end}
 .pf b{display:block;font-size:13cqw;font-weight:900;letter-spacing:-.03em;line-height:1}
 .pf span{font-size:4cqw;font-weight:700;opacity:.85}
@@ -821,6 +1093,11 @@ code{font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:800}
 .anim .seen .slam{animation:slam 1s cubic-bezier(.2,.9,.3,1.1) 1.1s both}
 .anim .badge.rv{transform:scale(.2) rotate(-140deg);transition-delay:1.6s;transition-duration:.4s,1.1s}
 .anim .seen .badge.rv{transform:none}
+.anim .qc.rv{transform:scale(.6) rotate(-4deg);transition-timing-function:ease,cubic-bezier(.3,1.6,.5,1)}
+.anim .md.rv{transform:translateY(60px) rotate(-3deg)}
+.anim .seen .qc.rv,.anim .seen .md.rv{transform:none}
+.anim .lanes>i{opacity:0;transform:scaleY(.15);transition:opacity .3s,transform .55s cubic-bezier(.3,1.6,.5,1);transition-delay:calc(var(--c)*140ms + .7s)}
+.anim .seen .lanes>i{opacity:1;transform:none}
 /* ambient loops */
 .anim .blob{animation:drift 24s ease-in-out infinite alternate}
 .anim .b2{animation-duration:30s;animation-direction:alternate-reverse}.anim .b3{animation-duration:19s}
@@ -838,6 +1115,7 @@ code{font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:800}
 .anim .marq{overflow:hidden;-webkit-mask-image:linear-gradient(90deg,transparent,#000 6%,#000 94%,transparent);mask-image:linear-gradient(90deg,transparent,#000 6%,#000 94%,transparent)}
 .anim .marq .mt{display:flex;width:max-content;animation:mq 46s linear infinite}
 .anim .marq .chips{flex-wrap:nowrap;padding-right:.5rem;margin-top:.3rem}
+.anim .marq .chips span{max-width:none}
 .anim .marq .dup{display:flex}
 .anim section:not(.on) *,.anim section:not(.on) ::before{animation-play-state:paused!important}
 @keyframes drift{to{transform:translate(9vmax,7vmax) scale(1.18)}}
@@ -849,6 +1127,8 @@ code{font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:800}
 @keyframes float{to{transform:translateY(-4vh) rotate(-2deg)}}
 @keyframes mq{to{transform:translateX(-50%)}}
 @keyframes seg{from{transform:scaleX(0)}to{transform:none}}
+@keyframes pop{50%{transform:scale(1.07)}}
+@keyframes shake{25%{transform:translateX(-8px)}75%{transform:translateX(8px)}}
 @keyframes slam{0%{opacity:0;transform:scale(2.6) rotate(-8deg)}55%{opacity:1;transform:scale(.93) rotate(1deg)}75%{transform:scale(1.03)}100%{opacity:1;transform:none}}
 @media (max-width:820px){
  .clock,.dtype{grid-template-columns:1fr}
@@ -868,7 +1148,31 @@ code{font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:800}
  .hb{grid-template-columns:3.6rem 1fr 3.6rem;font-size:1rem}
  .vbars{height:140px}
  .ico{width:44px;height:44px}
+ .polwrap{max-width:270px}
  section{padding-bottom:3.8rem}
+ .quiz{grid-template-columns:1fr;gap:.6rem}
+ .qc{min-height:3.6rem;padding:.55rem .9rem}
+ .lanes{grid-template-columns:repeat(var(--m),minmax(0,1fr));gap:3px}
+ .lanes>span:first-child{display:none}
+ .ln{grid-column:1/-1;margin-top:.4rem;font-size:.95rem}
+ .lm{font-size:0}.lm::after{content:attr(data-s);font-size:.72rem}
+ .lanes>i{height:1.5rem;border-radius:4px}
+ .mem{grid-template-columns:1fr;gap:.6rem}.md{padding:.7rem .9rem;border-radius:16px}.md b{font-size:2rem}.md q{font-size:.85rem}
+ .mini .tile{padding:.5rem .6rem}.mini .tile p{font-size:.78rem}
+ .foot{font-size:.86rem;line-height:1.32;max-height:calc(100vh - 10rem);overflow-y:auto;overscroll-behavior:contain}
+ .foot li{margin:.22rem 0}
+ .t-cmt .polwrap{max-width:215px}.t-cmt .line{margin-top:.55rem}.t-cmt .hb{margin:.28rem 0}
+ /* dense cards: smaller text, and a scroll inside the card as the last resort */
+ .robots{gap:.5rem}.rb{padding:.55rem .7rem;border-radius:14px;gap:0}.ico{width:30px;height:30px;margin-bottom:.1rem}
+ .rb b{font-size:1.02rem}.rb span{font-size:.8rem;line-height:1.25}.rb small{font-size:.72rem}
+ .recs{grid-template-columns:1fr 1fr;gap:.45rem}.rec{padding:.5rem .65rem;border-radius:12px}
+ .rec b{font-size:1.25rem}.rec span{font-size:.76rem;line-height:1.25;overflow-wrap:anywhere}
+ .cols3{gap:.55rem}.blk{padding:.75rem .9rem;border-radius:14px}.blk h3{font-size:1.08rem}.blk p{font-size:.88rem;line-height:1.35}
+ .robots,.recs,.cols3{max-height:calc(100vh - 9.5rem);overflow-y:auto;overscroll-behavior:contain}
+ .marq .chips{gap:.35rem}.marq .chips span{font-size:.8rem;line-height:1.2;padding:.22rem .65rem}
+ .marq{max-height:8.3rem;overflow-y:auto;overscroll-behavior:contain}
+ .tile{padding:.85rem 1rem}
+ .anim .marq{max-height:none}
 }
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
 </style>
@@ -890,8 +1194,25 @@ code{font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:800}
     cards.forEach(function(c,k){c.classList.toggle('on',k===i);});
     clearTimeout(timer);if(root.classList.contains('play'))timer=setTimeout(function(){step(1);},9000);
   }
+  // share poster: only the poster, no controls. safe=1 removes project names, so that the image holds no client name.
+  var pc=document.querySelector('section.t-poster');
+  if(q.get('poster')&&pc){
+    root.classList.add('pmode');cards.forEach(function(c){if(c!==pc)c.remove();});
+    if(q.get('safe'))[].forEach.call(pc.querySelectorAll('.p5 span'),function(s,k){s.textContent='Project '+(k+1);});
+    return;
+  }
   if(one){cards.forEach(function(c,i){if(c.id!=='c'+one)c.style.display='none';else show(i);});return;}
   pb.hidden=false;
+  // quiz: a tap on a choice marks the answer and stays on the card
+  function answer(qz,k){
+    if(qz.classList.contains('done'))return;
+    var bs=qz.querySelectorAll('.qc'),a=+qz.dataset.a;if(!bs[k])return;
+    qz.classList.add('done');bs[a].classList.add('ok');if(k!==a)bs[k].classList.add('no');
+    qz.nextElementSibling.textContent=k===a?'Yes.':'It was '+bs[a].querySelector('span').textContent+'.';
+  }
+  [].forEach.call(document.querySelectorAll('.quiz'),function(qz){
+    [].forEach.call(qz.querySelectorAll('.qc'),function(b,k){b.addEventListener('click',function(){answer(qz,k);});});
+  });
   function go(i){i=Math.max(0,Math.min(N-1,i));cards[i].scrollIntoView({behavior:still?'auto':'smooth'});show(i);}
   function step(d){if(d>0&&cur===N-1)return setPlay(false);go(cur+d);}
   function setPlay(on){
@@ -906,7 +1227,9 @@ code{font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:800}
     step(e.clientX<innerWidth/3?-1:1);
   });
   addEventListener('keydown',function(e){
-    if(e.altKey||e.ctrlKey||e.metaKey||(e.target.closest&&e.target.closest('button,a')))return;
+    var qz=cards[cur]&&cards[cur].querySelector('.quiz');
+    if(qz&&/^[1-4]$/.test(e.key)&&!(e.altKey||e.ctrlKey||e.metaKey)){e.preventDefault();return answer(qz,+e.key-1);}
+    if(e.altKey||e.ctrlKey||e.metaKey||(e.target.closest&&e.target.closest('button:not(.qc),a')))return;
     var d={ArrowRight:1,ArrowDown:1,PageDown:1,' ':e.shiftKey?-1:1,ArrowLeft:-1,ArrowUp:-1,PageUp:-1}[e.key];
     if(d){e.preventDefault();step(d);}
   });
