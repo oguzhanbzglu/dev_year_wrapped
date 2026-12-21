@@ -7,9 +7,10 @@ External commands: git, glab, gh. Network: GET requests through `glab api` and `
 so a second run asks again only for other failures. Delete DIR/cache/ to fetch again.
 
 data.json schema (all dates in the local time zone of the machine):
-  meta        range, tz, hosts_used, hosts_skipped [{host, reason}], github {login}|null,
-              sources {name: used bool}, identities {known, matched [{name, email(masked), count}]},
-              generated, auto_keywords [str], dropped_push_events {host: {not_own, duplicate_sha, lookup_failed}},
+  meta        range, tz, hosts_used, hosts_skipped [{host, reason}],
+              github {login, commit_search_total, commit_search_read}|null, sources {name: used bool},
+              local_repos_scanned, identities {known {names, logins, emails(masked)}, matched [{name, email(masked), count}]},
+              generated, auto_keywords [str], dropped_push_events {host: {not_own, duplicate_sha, lookup_failed, auto}},
               network_requests, fails [str], prompt_samples bool,
               excluded_projects {patterns [str], matched int} (--exclude-project, no project names)
   days        {YYYY-MM-DD: {source: count}}, source = each GitLab host and "github"
@@ -17,13 +18,14 @@ data.json schema (all dates in the local time zone of the machine):
               busiest_day {date, count, by_source, top_repo}
   mrs         items [{kind gitlab_mr|github_pr, host, project, iid, title, state opened|merged|closed,
               created, ended, days_open, notes, squash}], totals {opened, merged, closed_without_merge,
-              still_open, reviewed, reviewed_by_kind, median_days_to_merge}, slowest [10 items],
+              still_open, reviewed, reviewed_by_kind, by_kind, median_days_to_merge, median_days_to_merge_by_host}, slowest [10 items],
               closed_without_merge [items], open_over_95_days {count, by_quarter},
               reviewed [items] (GitLab: approved or commented on by you, dated by your first such event),
               review_requests int, review_request_items [items] (GitLab MRs with you as an assigned reviewer)
-  commits     total, by_month, by_project, in_mr_lists, repos, by_source, merge_commits_left_out,
-              squash_only_groups_left_out, items [{sha, date, title, parents, projects, hosts, sources,
-              merge, squash_commit, counted}] (one record for each own SHA, counted = the one record of a group in total)
+  commits     total, by_month, by_project, in_mr_lists, repos, by_source, unique_shas_no_merge, merge_commits_left_out,
+              squash_only_groups_left_out, auto_left_out (groups with an automatic title, see --auto-title),
+              items [{sha, date, title, parents, projects, hosts, sources, merge, squash_commit, auto, counted}]
+              (one record for each own SHA, counted = the one record of a group in total, auto = automatic title)
   lines       added, deleted (without assets), added_all, deleted_all (with assets), asset_extensions, asset_paths,
               by_month {month: {added, deleted, added_all, deleted_all, commits}},
               by_extension [{ext, total, q1..q4}]
@@ -37,13 +39,13 @@ data.json schema (all dates in the local time zone of the machine):
   memorable   [{kind, date, value, unit, time HH:MM|null, project|null, titles [max 3]}], 0 to 6 items, kinds:
               most_commits, longest_day (2 h or more), latest_night (22:00..04:59), earliest_morning (05:00..07:59),
               most_merged (2 or more), most_prompts
-  records     most_notes_mr, longest_wait_merge, most_pushes_branch_day, top_month_lines,
-              median_month_lines, longest_mr_title, first_words
+  records     most_notes_mr, longest_wait_merge, most_pushes_branch_day [{host, project, ref, date, pushes}],
+              top_month_lines, median_month_lines, longest_mr_title {title, chars}, first_words
   quarters    [{label, months, commits, lines_added, mrs_opened, mrs_reviewed, prompts, mr_titles}]
   prompts     null without history, else total, skipped_personal, by_month, by_project, topics,
-              struggle_phrases, busiest_day, slash_commands, struggle_samples {month: [str]} ({} without --prompt-samples),
+              struggle_phrases, busiest_day, slash_commands [{command, total, by_month}], struggle_samples {month: [str]} ({} without --prompt-samples),
               pair {per_merged_mr, streak_days, top_hour, hours [24], active_days}
-  struggle    fix_titles_by_month {month: [fix, all]}, fix_samples [str], top_branch_days [items]
+  struggle    fix_titles_by_month {month: [fix, all]}, fix_samples [str], top_branch_days [{host, project, ref, date, pushes}]
   first_seen  {keyword: {first, total, by_month}}
 """
 import argparse

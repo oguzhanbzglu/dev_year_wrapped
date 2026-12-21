@@ -1162,6 +1162,7 @@ code{font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:800}
  .foot{font-size:.86rem;line-height:1.32;max-height:calc(100vh - 10rem);overflow-y:auto;overscroll-behavior:contain}
  .foot li{margin:.22rem 0}
  .t-cmt .polwrap{max-width:215px}.t-cmt .line{margin-top:.55rem}.t-cmt .hb{margin:.28rem 0}
+ .kick{font-size:.74rem;letter-spacing:.1em}
  /* dense cards: smaller text, and a scroll inside the card as the last resort */
  .robots{gap:.5rem}.rb{padding:.55rem .7rem;border-radius:14px;gap:0}.ico{width:30px;height:30px;margin-bottom:.1rem}
  .rb b{font-size:1.02rem}.rb span{font-size:.8rem;line-height:1.25}.rb small{font-size:.72rem}

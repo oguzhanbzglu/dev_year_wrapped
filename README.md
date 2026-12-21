@@ -34,7 +34,7 @@ Follow dev_year_wrapped/SKILL.md and make my developer year.
 
 - It reads the GitLab hosts and the GitHub account that you are logged in to, your local git clones and your Claude Code prompt history.
 - The option `--no-prompts` turns off the prompt history.
-- The collector does not send your prompts to a service. But `digest.md` holds short samples of your prompts. The agent reads the digest to write the story. If the agent is a hosted model, the samples go to the model provider. Use `--no-prompts` to keep them out of the digest.
+- The collector does not send your prompts to a service. By default, `digest.md` holds only counts and topics of your prompts. With `--prompt-samples`, it also holds short samples of your prompts. The agent reads the digest to write the story. If the agent is a hosted model, the samples go to the model provider. Use `--no-prompts` to keep them out of the digest.
 - The page, the data and the digest stay in the output folder on your machine.
 - The page has no links and loads nothing from the network.
 - Do not share the `cache/` folder in the output folder. It holds raw API replies.
