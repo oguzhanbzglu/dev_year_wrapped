@@ -62,11 +62,10 @@ SKIP_DIRS = {'install', 'build', '.cache', 'site-packages', 'node_modules'}
 NOT_COUNTED = {'deleted', 'joined', 'left', 'imported'}
 KW = ['moveit', 'ikfast', 'urdf', 'xacro', 'ros2_control', 'controller', 'hardware_interface', 'behavior', 'bt', 'perception',
       'yolo', 'camera', 'calibration', 'handeye', 'force', 'admittance', 'impedance', 'mpc', 'trajectory', 'planner', 'docker',
-      'ci', 'pre-commit', 'launch', 'gui', 'qt', 'agent', 'llm', 'skill', 'test', 'gtest', 'pytest', 'franka', 'dobot', 'kuka',
-      'ur', 'rebot', 'can', 'ethercat', 'ctrlx', 'realsense', 'depthai', 'octomap', 'pointcloud']
+      'ci', 'pre-commit', 'launch', 'gui', 'qt', 'agent', 'llm', 'skill', 'test', 'gtest', 'pytest', 'can',
+      'ethercat', 'octomap', 'pointcloud']
 # Short or ambiguous keywords get their own pattern. Other words match at a word start.
 SPECIAL = {'bt': r'(?<![a-z])bt(?![a-z])|behavior.?tree', 'ci': r'(?<![a-z])ci(?![a-z])|gitlab-ci',
-           'ur': r'(?-i:\bUR\d*e?\b)|ur[0-9]+e?(?![a-z])|universal.?robot',
            'can': r'(?-i:\bCAN\b)|socketcan|can[0-9](?![a-z])|can.?bus', 'qt': r'(?<![a-z])qt|pyqt', 'test': r'(?<![a-z])tests?(?![a-z])',
            'agent': r'(?<![a-z])agents?(?![a-z])', 'skill': r'(?<![a-z])skills?(?![a-z])', 'handeye': r'hand.?eye', 'pre-commit': r'pre.?commit',
            'force': r'(?<![a-z])force', 'gui': r'(?<![a-z])gui', 'mpc': r'(?<![a-z])mpcc?(?![a-z])', 'llm': r'(?<![a-z])llms?(?![a-z])'}

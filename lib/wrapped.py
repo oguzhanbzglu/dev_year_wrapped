@@ -346,7 +346,7 @@ def build(D, story):
             for s, ok in sources.items() if ok]
     add(('t-ink', f'<h1 class="cover kt">{words(t1)}<br><em>{words(t2, len(t1.split()))}</em></h1>'
          f'<p class="sub rv">{start:%d %b %Y} – {end:%d %b %Y}</p>'
-         f'<p class="sub rv">{len(used)} sources. {ndays} days. Every push, commit and review.</p><p class="hint rv">Tap, swipe or scroll ↓</p>', '',
+         f'<p class="sub rv">{NO_ACTIVITY if no_activity(D) else f"{len(used)} sources. {ndays} days. Every push, commit and review."}</p><p class="hint rv">Tap, swipe or scroll ↓</p>', '',
          BLOBS + ticker(f'{year} {t2.upper()}')))
 
     if tot['contributions']:
@@ -426,7 +426,8 @@ def build(D, story):
         ql = f'{qs[0]["label"]}', f'{qs[-1]["label"]}'
         mover = max(exts, key=lambda x: abs(x['q4'] - x['q1']))
         sentence = ''
-        if len(qs) >= 2 and mover['q4'] != mover['q1']:
+        # A range under 4 months has empty quarters, so the Q1 to Q4 compare means nothing there.
+        if sum(len(q['months']) for q in qs) >= 4 and mover['q1'] > 0 and mover['q4'] > 0 and mover['q4'] != mover['q1']:
             sentence = (f'<p class="line rv">The largest change: <b>{E(mover["ext"])}</b> went from <b>{k(mover["q1"])}</b> lines changed '
                         f'in {ql[0]} to <b>{k(mover["q4"])}</b> in {ql[1]}.</p>')
         add(('t-teal', kt('Your top genres') + hbars([(E(x['ext']), x['total']) for x in exts], fmt=k)
@@ -954,6 +955,13 @@ code{font-family:ui-monospace,Menlo,Consolas,monospace;font-weight:800}
 '''
 
 
+NO_ACTIVITY = 'No activity found in this range. Check the date range and the identities.'
+
+
+def no_activity(D):
+    return not D['totals']['contributions'] and not D['commits']['total']
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('--data', required=True, help='data.json from collect.py')
@@ -976,6 +984,8 @@ def main():
     page, ncards = build(D, story)
     with open(a.out, 'w', encoding='utf-8') as f:
         f.write(page)
+    if no_activity(D):
+        print(NO_ACTIVITY)
     print(f'Wrote {a.out} with {ncards} cards.')
 
 
