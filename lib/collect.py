@@ -9,7 +9,7 @@ makes no request. Delete DIR/cache/ to fetch again.
 data.json schema (all dates in the local time zone of the machine):
   meta        range, tz, hosts_used, hosts_skipped [{host, reason}], github {login}|null,
               sources {name: used bool}, identities {known, matched [{name, email(masked), count}]},
-              generated, dropped_push_events {host: {not_own, duplicate_sha, lookup_failed}},
+              generated, auto_keywords [str], dropped_push_events {host: {not_own, duplicate_sha, lookup_failed}},
               network_requests, fails [str]
   days        {YYYY-MM-DD: {source: count}}, source = each GitLab host and "github"
   totals      contributions, by_source, active_days, longest_streak {days, end},
@@ -21,7 +21,7 @@ data.json schema (all dates in the local time zone of the machine):
   commits     total, by_month, by_project, in_mr_lists, repos, by_source, merge_commits_left_out,
               squash_only_groups_left_out, items [{sha, date, title, parents, projects, hosts, sources,
               merge, squash_commit, counted}] (one record for each own SHA, counted = part of total)
-  lines       added, deleted (without assets), added_all, deleted_all (with assets), asset_extensions,
+  lines       added, deleted (without assets), added_all, deleted_all (with assets), asset_extensions, asset_paths,
               by_month {month: {added, deleted, added_all, deleted_all, commits}},
               by_extension [{ext, total, q1..q4}]
   projects    items [{host, project, events, active_days, est_days, first, last}],
@@ -55,7 +55,9 @@ FIX_RE = re.compile(r'fix|revert|wip|try|debug|hack|workaround|again|temp', re.I
 STRUGGLE_RE = re.compile(r"still|again|not work|doesn.?t work|didn.?t work|broken|crash|stuck|wrong|why|error|fail", re.I)
 PERSONAL_RE = re.compile(r'bank|expense|salary|rent|tax|visa|family|insurance|invest|flight|doctor', re.I)
 MERGE_RE = re.compile(r'^Merge (branch|remote-tracking|pull request|tag)', re.I)
-ASSET = ('.obj', '.stl', '.dae', '.usd', '.usda', '.jsonl', '.ply', '.pcd', '.png', '.svg', '.html', '.js', '.css', '.lock', '.csv')
+ASSET = ('.obj', '.stl', '.dae', '.usd', '.usda', '.jsonl', '.ply', '.pcd', '.png', '.svg', '.lock', '.csv')
+ASSET_DIRS = ('node_modules', 'dist', 'build', 'vendor', 'third_party')
+ASSET_NAMES = ('.min.js', '.min.css', '.map', 'package-lock.json', 'yarn.lock')
 SKIP_DIRS = {'install', 'build', '.cache', 'site-packages', 'node_modules'}
 NOT_COUNTED = {'deleted', 'joined', 'left', 'imported'}
 KW = ['moveit', 'ikfast', 'urdf', 'xacro', 'ros2_control', 'controller', 'hardware_interface', 'behavior', 'bt', 'perception',
@@ -69,6 +71,18 @@ SPECIAL = {'bt': r'(?<![a-z])bt(?![a-z])|behavior.?tree', 'ci': r'(?<![a-z])ci(?
            'agent': r'(?<![a-z])agents?(?![a-z])', 'skill': r'(?<![a-z])skills?(?![a-z])', 'handeye': r'hand.?eye', 'pre-commit': r'pre.?commit',
            'force': r'(?<![a-z])force', 'gui': r'(?<![a-z])gui', 'mpc': r'(?<![a-z])mpcc?(?![a-z])', 'llm': r'(?<![a-z])llms?(?![a-z])'}
 KWRE = {k: re.compile(SPECIAL.get(k, r'(?<![a-z])' + re.escape(k)), re.I) for k in KW}
+# Common English and git words that are never a topic.
+STOP = set('''add adds added adding fix fixes fixed fixing update updates updated updating merge merged merging branch branches
+with from into this that these those then than when what where which while will would should could have been were they them
+their there here also only some more most other just make makes made used uses using use set sets new old for and the not
+remove removed removes removing change changes changed changing move moved rename renamed refactor refactored cleanup clean
+initial init first last version bump revert reverts reverted master main develop feature feat chore docs readme wip tmp temp
+file files code line lines work works working does done after before over under about each both same like need needs want
+again back down left right part parts name names list default support supported option options value values
+correct check checks small minor typo format style draft based able enable enabled disable disabled
+real repo repos commit commits index start setup config configs configuration document documents time edit issue issues
+auto method group item items request requests pull push step steps
+'''.split())
 
 CACHE = ''
 REQUESTS = []
@@ -109,6 +123,24 @@ def rkey(name):
 
 def kws(text):
     return [k for k, r in KWRE.items() if r.search(text)]
+
+
+def is_asset(p):
+    # numstat shows a rename as "a/{x => y}/f" or "x => y". Check the new path.
+    p = p.lower()
+    new = re.sub(r'\{[^{}]*=> ([^{}]*)\}', r'\1', p).split(' => ')[-1].replace('//', '/').strip()
+    return new.endswith(ASSET + ASSET_NAMES) or any(d in ASSET_DIRS for d in new.split('/')[:-1])
+
+
+def auto_keywords(texts, n=30):
+    # Words of 4 or more letters that occur 8 times or more and that the fixed list does not cover.
+    cnt = Counter(t for s in texts for t in re.split(r'[^a-z0-9]+', fold(s)) if len(t) >= 4 and not t.isdigit() and t not in STOP)
+    out = []
+    for w, c in cnt.most_common():
+        # A word matches at a word start, so "robot" already covers "robots".
+        if c >= 8 and len(out) < n and not kws(w) and not any(w.startswith(x) for x in out):
+            out.append(w)
+    return out
 
 
 def cache_file(host, path):
@@ -182,8 +214,9 @@ def pmap(fn, items):
 
 # ---------- identity ----------
 class Identity:
-    def __init__(self):
+    def __init__(self, exclude=()):
         self.emails, self.logins, self.names = set(), set(), set()
+        self.exclude = [fold(x) for x in exclude if x]
         self.matched = Counter()
 
     def add(self, emails=(), logins=(), names=()):
@@ -199,11 +232,23 @@ class Identity:
                 out.add((t[0], t[-1]))
         return out
 
+    def excluded(self, name, email):
+        return any(x in fold(name) or x in fold(email) for x in self.exclude)
+
     def own(self, name, email, count=True):
         name, email = name or '', email or ''
         e, n = fold(email), fold(name)
-        ok = e in self.emails or any(len(x) >= 3 and (x in e.split('@')[0] or x in n) for x in self.logins) \
-            or any(a in n and b in n for a, b in self.pairs())
+        if self.excluded(name, email):
+            return False
+        lp = e.split('@')[0]
+        nt = [t for t in re.split(r'[^a-z0-9]+', n) if t]
+        toks = set(nt) | set(re.split(r'[^a-z0-9]+', lp))
+        flat = lambda s: re.sub(r'[^a-z0-9]+', '', s)
+        # A login matches only as a whole: the local part, the local part after a GitHub "12345+" prefix,
+        # the whole name without separators, or one whole token of the name or the local part.
+        ok = e in self.emails or any(len(x) >= 3 and (x == lp or x == re.sub(r'^\d+\+', '', lp) or flat(x) == flat(n) or x in toks)
+                                     for x in self.logins) \
+            or any(a in nt and b in nt for a, b in self.pairs())
         if ok and count:
             self.matched[(name, email)] += 1
         return ok
@@ -227,7 +272,7 @@ def glab_config_hosts():
     try:
         lines = open(os.path.join(base, 'config.yml')).read().splitlines()
     except OSError:
-        return []
+        lines = []
     hosts, inside, indent = [], False, None
     for line in lines:
         if re.match(r'^hosts:\s*$', line):
@@ -239,6 +284,25 @@ def glab_config_hosts():
             if m and (indent is None or m.group(1) == indent):
                 indent = m.group(1)
                 hosts.append(m.group(2))
+    if not hosts and shutil.which('glab'):
+        hosts = status_hosts()
+    return list(dict.fromkeys(hosts))
+
+
+def status_hosts(text=None):
+    # The config file can be in another place. `glab auth status` knows it. Some versions print to stderr.
+    # Only host names leave this function. The `user` request later tests each host.
+    if text is None:
+        try:
+            r = subprocess.run(['glab', 'auth', 'status'], capture_output=True, text=True, timeout=60)
+            text = r.stdout + '\n' + r.stderr
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+    hosts = []
+    for line in text.splitlines():
+        m = re.match(r'([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d+)?)\s*$', line) or re.search(r'Logged in to ([A-Za-z0-9.\-:]+[A-Za-z0-9])', line)
+        if m:
+            hosts.append(m.group(1))
     return list(dict.fromkeys(hosts))
 
 
@@ -291,7 +355,7 @@ class Commits:
         self.c = {}
 
     def add(self, sha, d, title, parents, name, email, host, proj, src, files=None, force=False):
-        if not (force or self.ident.own(name, email)):
+        if not (force or self.ident.own(name, email)) or self.ident.excluded(name, email):
             return
         dd = local(d)
         if not self.start <= dd.date() <= self.end:
@@ -421,7 +485,7 @@ def collect(args):
     end = date.fromisoformat(args.to) if args.to else today
     start = date.fromisoformat(args.frm) if args.frm else end - timedelta(days=364)
     now = datetime.now().astimezone()
-    ident = Identity()
+    ident = Identity(args.exclude_identity)
     used, skipped, users, login = detect(args, ident)
     for s in skipped:
         print(f'skip {s["host"]}: {s["reason"]}')
@@ -653,7 +717,7 @@ def build(args, start, end, now, ident, used, skipped, gh_meta, C, events, mrs, 
         mm = k[0][:7]
         lm[mm]['commits'] += 1
         for a, dl, p in files:
-            asset = p.lower().rstrip(' }').endswith(ASSET)
+            asset = is_asset(p)
             lm[mm]['added_all'] += a
             lm[mm]['deleted_all'] += dl
             if not asset:
@@ -662,7 +726,7 @@ def build(args, start, end, now, ident, used, skipped, gh_meta, C, events, mrs, 
             x = os.path.splitext(p.split('=>')[-1].strip(' }'))[1].lower() or os.path.basename(p)
             ext[x][f'q{qof.get(mm, 0) + 1}'] += a + dl
     lines = {k: sum(v[k] for v in lm.values()) for k in ('added', 'deleted', 'added_all', 'deleted_all')}
-    lines.update({'asset_extensions': list(ASSET), 'by_month': {mm: dict(v) for mm, v in sorted(lm.items())},
+    lines.update({'asset_extensions': list(ASSET), 'asset_paths': [d + '/' for d in ASSET_DIRS] + list(ASSET_NAMES), 'by_month': {mm: dict(v) for mm, v in sorted(lm.items())},
                   'by_extension': [{'ext': x, 'total': sum(c.values()), **{f'q{i}': c[f'q{i}'] for i in range(1, 5)}}
                                    for x, c in sorted(ext.items(), key=lambda x: -sum(x[1].values()))[:25]]})
 
@@ -707,6 +771,11 @@ def build(args, start, end, now, ident, used, skipped, gh_meta, C, events, mrs, 
                'longest_mr_title': {'title': longest['title'], 'chars': len(longest['title'])} if longest else None,
                'first_words': Counter(r['title'].split()[0].split('/')[0].capitalize() for r in mrs if r['title'].split()).most_common(5)}
 
+    # topic words of this person, added to the fixed list for first_seen and the prompt topics
+    pnames = {p.split('/')[-1] for _, p in pev} | {p.split('/')[-1] for p in bpn.values()}
+    auto = auto_keywords([r['title'] for r in mrs] + [k[1] for k in real] + sorted(pnames))
+    KWRE.update({w: re.compile(r'(?<![a-z])' + re.escape(w), re.I) for w in auto})
+
     # prompts
     prompts = None if args.no_prompts else load_prompts(args, start, end)
 
@@ -746,7 +815,7 @@ def build(args, start, end, now, ident, used, skipped, gh_meta, C, events, mrs, 
             'identities': {'known': {'names': sorted(ident.names), 'logins': sorted(ident.logins),
                                      'emails': sorted(mask(e) for e in ident.emails)},
                            'matched': [{'name': n, 'email': e, 'count': k} for (n, e), k in masked.most_common()]},
-            'generated': now.isoformat(timespec='seconds'),
+            'generated': now.isoformat(timespec='seconds'), 'auto_keywords': auto,
             'dropped_push_events': {h: dict(c) for h, c in dropped.items()},
             'network_requests': len(REQUESTS), 'fails': FAILS}
     return {'meta': meta, 'days': days, 'totals': totals, 'mrs': mrs_sec, 'commits': commits, 'lines': lines,
@@ -897,6 +966,7 @@ def main():
     ap.add_argument('--scan-root', default=os.path.expanduser('~'))
     ap.add_argument('--exclude-path', action='append', default=[], help='leave prompts of project paths with this text out')
     ap.add_argument('--name', help='your full name as in your commits, "First Last"')
+    ap.add_argument('--exclude-identity', action='append', default=[], help='an author whose name or e-mail has this text is never you')
     args = ap.parse_args()
     global CACHE
     CACHE = os.path.join(args.out, 'cache')

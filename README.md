@@ -6,9 +6,11 @@ This kit makes a "year in code" page for one developer. An agent follows `SKILL.
 
 ## Requirements
 
-- `python3` and `git`.
+- Python 3.8 or later, and `git`. The scripts use the standard library only. They need no `pip` package.
 - A login in at least one of `glab` and `gh`.
-- A Chrome or Chromium browser (`google-chrome`, `chromium` or `chromium-browser`) for the card check. Without a browser, the agent does not check the cards as images.
+- A Chrome or Chromium browser (`google-chrome`, `chromium`, `chromium-browser`, or Google Chrome on macOS) for the card check. Without a browser, the agent does not check the cards as images.
+
+The agent installs a missing `python3`, `git`, `glab` or `gh` with `apt-get`, `snap` or `brew`. It tells you first what it installs. It asks before it installs `glab` or `gh` for a host type that you do not use yet. It does not install a browser. It never logs in for you and never asks for a token.
 
 ## How to use it
 

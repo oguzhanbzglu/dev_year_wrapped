@@ -35,11 +35,46 @@ Expected time: 10 to 20 minutes. The first collector run takes 2 to 10 minutes. 
 
 ## Preconditions
 
-1. Run `python3 --version` and `git --version`. Both must work.
-2. Run `glab auth status`. Note each GitLab host that shows "Logged in".
-3. Run `gh auth status`. Note if github.com shows "Logged in".
-4. At least one of `glab` and `gh` must be logged in.
-5. If none is logged in, stop. Tell the person to run `glab auth login --hostname <host>` or `gh auth login`. Do not log in for the person. Do not ask for a token. Do not install tools without the person's consent.
+The scripts use the Python standard library only. They need no `pip` package. Do not create a virtual environment.
+
+### Check
+
+1. Run `python3 --version`. The version must be 3.8 or later. If `python3` exists but is older, tell the person and stop.
+2. Run `git --version`.
+3. Run `glab --version` and `gh --version`.
+4. If `glab` exists, run `glab auth status`. Note each GitLab host that shows "Logged in".
+5. If `gh` exists, run `gh auth status`. Note if github.com shows "Logged in".
+6. Look for a browser for the card check: `google-chrome`, `chromium`, `chromium-browser`, or `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome` on macOS.
+
+### Install what is missing
+
+Install only what is missing. Before you install, tell the person in one line what is missing and what you install. Do not ask a question for `python3` and `git`.
+
+For `glab` and `gh`, find out first which hosts the person uses:
+
+- If `glab` is missing and `gh` is installed, ask one question: "Do you also use GitLab?" Install `glab` only if the answer is yes.
+- If `gh` is missing and `glab` is installed, ask one question: "Do you also use GitHub?" Install `gh` only if the answer is yes.
+- If both are missing, ask one question: "Do you use GitLab, GitHub or both?" Install the tools for the answer.
+
+Commands:
+
+- Debian and Ubuntu: `sudo apt-get update`, then `sudo apt-get install -y PACKAGES`. Put only the missing packages of `python3 git glab gh` in `PACKAGES`.
+- Ubuntu 24.04 has `glab` and `gh` in the `universe` component. On other versions, run `apt-cache policy glab gh` first. "Candidate: (none)" means that apt has no package.
+- If apt has no `glab` package, run `sudo snap install glab`. GitLab publishes this snap.
+- If apt has no `gh` package, tell the person to install `gh` with the steps for their system on the GitHub CLI website. Wait until the person says that it is done.
+- macOS: `brew install gh glab`. Use `brew install git python` for a missing `git` or `python3`. If `brew` does not exist, tell the person. Do not install Homebrew.
+
+`sudo` can ask for a password. Run `sudo -n true` first. If it fails, you cannot give the password. Then give the person the exact install command and wait. In Claude Code, the person can run it with the `!` prefix, for example `! sudo apt-get install -y glab`. Run the checks again when the person says that it is done.
+
+The browser is optional. Do not install a browser. If no browser exists, tell the person that the card check as images is skipped.
+
+### Log in
+
+1. At least one of `glab` and `gh` must be logged in.
+2. Do not log in for the person. Do not ask for a token.
+3. For each tool that is not logged in, give the person the command: `glab auth login --hostname <host>` or `gh auth login`.
+4. Continue when the person says that the login is done.
+5. If none is logged in after that, stop.
 
 ## Step 1: ask the person
 
@@ -71,6 +106,7 @@ Other options:
 - `--no-prompts`: do not read the prompt history.
 - `--scan-root DIR`: the folder to search for local git clones. Default: the home folder.
 - `--name "First Last"`: the full name of the person as in their commits.
+- `--exclude-identity "TEXT"`: an author whose name or e-mail contains `TEXT` is never the person. Repeat it for each identity.
 
 After the run:
 
@@ -78,7 +114,7 @@ After the run:
 2. Show the list "Identities that matched" from the output.
 3. Ask once: "Are all these identities you? Is a name or an email missing?"
 4. If a name is missing, run the command again with `--name "First Last"`. The cache keeps the run short.
-5. If an identity is not the person, report it. The collector has no option to remove one identity.
+5. If an identity is not the person, run the command again with `--exclude-identity "TEXT"`. Use a part of the name or the e-mail of that identity as `TEXT`.
 6. Read the "Failures" section of `OUT/digest.md`. Tell the person the number of failed requests.
 7. A 403 reply on a project of another person is normal. The person has no access to that project. Tell the person this when such a line exists.
 
@@ -184,7 +220,7 @@ Put facts with numbers in the chips, for example "60 repos". Put 3 to 5 topic wo
 
 2. If it stops with "story.json is not valid", correct each listed error. Run it again.
 3. Note the number of cards N from the line "Wrote ... with N cards."
-4. Render each card to a PNG in the static mode. Use `google-chrome`, `chromium` or `chromium-browser`, whichever exists:
+4. Render each card to a PNG in the static mode. Use `google-chrome`, `chromium`, `chromium-browser` or `"/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"`, whichever exists:
 
    ```bash
    mkdir -p OUT/shots

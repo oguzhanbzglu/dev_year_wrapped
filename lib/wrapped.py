@@ -590,7 +590,8 @@ def footnotes(D, used, clock):
     if D['projects']['items']:
         out.append('Project time share is an estimate from the share of events on each active day, not from hours.')
     if lines['added']:
-        out.append(E('Lines of code come from the local clones only. They leave out ' + ' '.join(lines.get('asset_extensions', [])) + '.'))
+        out.append(E('Lines of code come from the local clones only. They leave out ' + ' '.join(lines.get('asset_extensions', []))
+                       + (' and ' + ' '.join(lines['asset_paths']) if lines.get('asset_paths') else '') + '.'))
     if clock:
         out.append(E(f'The clock uses {sum(D["clock"]["hours"]):,} GitLab events in the time zone {m["tz"]}. GitHub has no hours.'))
     if m.get('fails'):
